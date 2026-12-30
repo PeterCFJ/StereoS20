@@ -1,0 +1,1683 @@
+# Stereo S20 - dit ene bestand bevat de hele app en bouwt de APK.
+name: APK bouwen
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  bouwen:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Bestand Cam.java (deel 1)
+        run: |
+          mkdir -p src/nl/stereo/s20
+          cat > src/nl/stereo/s20/Cam.java <<'EINDE_BESTAND'
+          package nl.stereo.s20;
+
+          import android.annotation.SuppressLint;
+          import android.content.Context;
+          import android.graphics.ImageFormat;
+          import android.graphics.Rect;
+          import android.graphics.SurfaceTexture;
+          import android.hardware.camera2.CameraAccessException;
+          import android.hardware.camera2.CameraCaptureSession;
+          import android.hardware.camera2.CameraCharacteristics;
+          import android.hardware.camera2.CameraDevice;
+          import android.hardware.camera2.CameraManager;
+          import android.hardware.camera2.CameraMetadata;
+          import android.hardware.camera2.CaptureRequest;
+          import android.hardware.camera2.CaptureResult;
+          import android.hardware.camera2.TotalCaptureResult;
+          import android.hardware.camera2.params.ColorSpaceTransform;
+          import android.hardware.camera2.params.MeteringRectangle;
+          import android.hardware.camera2.params.RggbChannelVector;
+          import android.hardware.camera2.params.StreamConfigurationMap;
+          import android.media.Image;
+          import android.media.ImageReader;
+          import android.os.Handler;
+          import android.os.HandlerThread;
+          import android.os.SystemClock;
+          import android.util.Range;
+          import android.util.Size;
+          import android.view.Surface;
+
+          import java.nio.ByteBuffer;
+          import java.util.ArrayDeque;
+          import java.util.Arrays;
+
+          /**
+           * Camera die doorlopend beelden op volle grootte maakt en de laatste paar bewaart. Een foto is het
+           * bewaarde beeld dat het dichtst bij het gevraagde moment ligt, dus zonder afdrukvertraging.
+           */
+          final class Cam {
+              interface Cb {
+                  void onInfo(String s);
+                  /** Aangeroepen op de camerathread, voor elk beeld. ts in lokale cameratijd. */
+                  void onFrame(long ts, TotalCaptureResult r);
+              }
+              interface Grab { void onImage(byte[] nv21, int w, int h, long ts); void onFail(String why); }
+
+              private static final int KEEP = 5;
+              static final long NOMINAL = 33_333_333L;
+
+              private final CameraManager mgr;
+              private final boolean master;
+              private final Cb cb;
+              private final HandlerThread thread = new HandlerThread("s20-camera");
+              private final HandlerThread copyThread = new HandlerThread("s20-kopie");
+              private final Handler h, copy;
+
+              private CameraDevice dev;
+              private CameraCaptureSession ses;
+              private ImageReader reader;
+              private Surface preview;
+              private CameraCharacteristics ch;
+              private Range<Integer> fps;
+              private long frameDuration = NOMINAL;
+              private int rotation;
+              private boolean closed;
+              private boolean realtime;
+              private final ArrayDeque<Image> ring = new ArrayDeque<>();
+              private long wantTs;
+              private Grab want;
+
+              private boolean manual;
+              private Session.State state;
+              private float focusX = -1, focusY = -1;
+
+              volatile boolean running;
+              volatile String details = "";
+
+              Cam(Context c, boolean master, Cb cb) {
+                  mgr = (CameraManager) c.getSystemService(Context.CAMERA_SERVICE);
+                  this.master = master; this.cb = cb;
+                  thread.start(); copyThread.start();
+                  h = new Handler(thread.getLooper());
+                  copy = new Handler(copyThread.getLooper());
+              }
+
+              /** De klok waarin de camera zijn tijdstempels geeft. */
+              long now() { return realtime ? SystemClock.elapsedRealtimeNanos() : System.nanoTime(); }
+
+              /** Eerst aanroepen: kiest de camera en geeft de previewgrootte. */
+              Size prepare(SurfaceTexture st) throws CameraAccessException {
+                  String id = null;
+                  for (String i : mgr.getCameraIdList()) {
+                      Integer f = mgr.getCameraCharacteristics(i).get(CameraCharacteristics.LENS_FACING);
+                      if (f != null && f == CameraMetadata.LENS_FACING_BACK) { id = i; break; }
+                  }
+                  if (id == null) throw new IllegalStateException("geen camera achterop gevonden");
+                  ch = mgr.getCameraCharacteristics(id);
+                  Integer src = ch.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE);
+                  realtime = src != null && src == CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME;
+                  Integer or = ch.get(CameraCharacteristics.SENSOR_ORIENTATION);
+                  rotation = or == null ? 90 : or;
+                  int[] caps = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
+                  manual = has(caps, CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR);
+
+                  StreamConfigurationMap map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                  Size photo = null;
+                  for (Size s : map.getOutputSizes(ImageFormat.YUV_420_888)) {
+                      if (s.getWidth() * 3 != s.getHeight() * 4 || s.getWidth() > 4100) continue;
+                      if (map.getOutputMinFrameDuration(ImageFormat.YUV_420_888, s) > 34_000_000L) continue;
+                      if (photo == null || s.getWidth() > photo.getWidth()) photo = s;
+                  }
+                  if (photo == null) throw new IllegalStateException("geen geschikte fotogrootte gevonden");
+                  Size view = null;
+                  for (Size s : map.getOutputSizes(SurfaceTexture.class)) {
+                      if (s.getWidth() * 3 != s.getHeight() * 4 || s.getWidth() > 1920) continue;
+                      if (view == null || s.getWidth() > view.getWidth()) view = s;
+                  }
+                  if (view == null) view = new Size(640, 480);
+
+                  Range<Integer>[] rs = ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+                  for (Range<Integer> r : rs)
+                      if (r.getLower().equals(r.getUpper()) && r.getUpper() <= 30 && (fps == null || r.getUpper() > fps.getUpper())) fps = r;
+
+                  reader = ImageReader.newInstance(photo.getWidth(), photo.getHeight(), ImageFormat.YUV_420_888, KEEP + 3);
+                  reader.setOnImageAvailableListener(r -> onImage(r), h);
+                  st.setDefaultBufferSize(view.getWidth(), view.getHeight());
+                  preview = new Surface(st);
+                  details = "camera " + id + ", " + photo.getWidth() + "×" + photo.getHeight()
+                          + (manual ? "" : ", geen handbediening") + (realtime ? "" : ", andere klok");
+                  this.id = id;
+                  return view;
+              }
+
+              private String id;
+
+              @SuppressLint("MissingPermission")
+              void open() throws CameraAccessException {
+                  mgr.openCamera(id, new CameraDevice.StateCallback() {
+                      @Override public void onOpened(CameraDevice d) {
+                          if (closed) { d.close(); return; }
+                          dev = d;
+                          try {
+                              d.createCaptureSession(Arrays.asList(preview, reader.getSurface()), new CameraCaptureSession.StateCallback() {
+                                  @Override public void onConfigured(CameraCaptureSession s) {
+                                      if (closed) return;
+                                      ses = s;
+                                      repeat();
+                                  }
+                                  @Override public void onConfigureFailed(CameraCaptureSession s) { cb.onInfo("Camera instellen mislukt"); }
+                              }, h);
+                          } catch (Exception e) { cb.onInfo("Camerafout: " + e.getMessage()); }
+                      }
+                      @Override public void onDisconnected(CameraDevice d) { running = false; d.close(); dev = null; ses = null; cb.onInfo("Camera is door een andere app overgenomen"); }
+                      @Override public void onError(CameraDevice d, int e) { running = false; d.close(); dev = null; ses = null; cb.onInfo("Camerafout " + e); }
+                  }, h);
+              }
+
+              void close() {
+                  running = false;
+                  h.post(() -> {
+                      closed = true;
+                      if (want != null) { want.onFail("camera gesloten"); want = null; }
+                      if (dev != null) dev.close();
+                      dev = null; ses = null;
+                      for (Image i : ring) i.close();
+                      ring.clear();
+                      // de lezer pas sluiten als een lopende kopie klaar is
+                      copy.post(() -> {
+                          if (reader != null) reader.close();
+                          if (preview != null) preview.release();
+                          copyThread.quitSafely();
+                      });
+                      thread.quitSafely();
+                  });
+              }
+
+              // ------------------------------------------------------------------ opdrachten
+
+              private static boolean has(int[] a, int v) {
+                  if (a != null) for (int i : a) if (i == v) return true;
+                  return false;
+              }
+
+              private CaptureRequest.Builder build(long extra) throws CameraAccessException {
+                  CaptureRequest.Builder b = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+                  b.addTarget(preview);
+                  b.addTarget(reader.getSurface());
+                  b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO);
+                  if (fps != null) b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fps);
+                  // beeldstabilisatie verschuift het beeld per telefoon anders en verstoort de dieptewerking
+                  b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
+                  if (has(ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION), CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF))
+                      b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF);
+
+                  if (focusX < 0) {
+                      b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+                  } else {
+                      b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO);
+                      MeteringRectangle[] m = {region()};
+                      Integer af = ch.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF), ae = ch.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE);
+                      if (af != null && af > 0) b.set(CaptureRequest.CONTROL_AF_REGIONS, m);
+                      if (ae != null && ae > 0) b.set(CaptureRequest.CONTROL_AE_REGIONS, m);
+                  }
+
+                  Session.State s = state;
+                  if (!master && manual && s != null && s.exposure > 0) {
+                      Range<Integer> iso = ch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
+                      Range<Long> exp = ch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
+                      b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF);
+                      b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp == null ? Long.valueOf(s.exposure) : exp.clamp(s.exposure));
+          EINDE_BESTAND
+      - name: Bestand Cam.java (deel 2)
+        run: |
+          mkdir -p src/nl/stereo/s20
+          cat >> src/nl/stereo/s20/Cam.java <<'EINDE_BESTAND'
+                      b.set(CaptureRequest.SENSOR_SENSITIVITY, iso == null ? Integer.valueOf(s.iso) : iso.clamp(s.iso));
+                      Range<Integer> boost = ch.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE);
+                      if (boost != null) b.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, boost.clamp(s.boost));
+                      b.set(CaptureRequest.SENSOR_FRAME_DURATION, Math.max(frameDuration, s.exposure) + extra);
+                      if (s.color) {
+                          b.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_OFF);
+                          b.set(CaptureRequest.COLOR_CORRECTION_MODE, CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX);
+                          b.set(CaptureRequest.COLOR_CORRECTION_GAINS, new RggbChannelVector(s.gains[0], s.gains[1], s.gains[2], s.gains[3]));
+                          b.set(CaptureRequest.COLOR_CORRECTION_TRANSFORM, new ColorSpaceTransform(s.matrix));
+                      }
+                  }
+                  return b;
+              }
+
+              /** Tikpunt op het rechtopstaande beeld (0..1) naar sensorcoördinaten. */
+              private MeteringRectangle region() {
+                  Rect a = ch.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+                  float x, y;
+                  switch (rotation) {
+                      case 90:  x = focusY;     y = 1 - focusX; break;
+                      case 180: x = 1 - focusX; y = 1 - focusY; break;
+                      case 270: x = 1 - focusY; y = focusX;     break;
+                      default:  x = focusX;     y = focusY;
+                  }
+                  int s = a.width() / 10;
+                  int l = Math.max(0, Math.min(a.width() - s, (int) (x * a.width()) - s / 2));
+                  int t = Math.max(0, Math.min(a.height() - s, (int) (y * a.height()) - s / 2));
+                  return new MeteringRectangle(l, t, s, s, MeteringRectangle.METERING_WEIGHT_MAX - 1);
+              }
+
+              private final CameraCaptureSession.CaptureCallback results = new CameraCaptureSession.CaptureCallback() {
+                  @Override public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest q, TotalCaptureResult r) {
+                      Long ts = r.get(CaptureResult.SENSOR_TIMESTAMP);
+                      if (ts == null || closed) return;
+                      running = true;
+                      cb.onFrame(ts, r);
+                  }
+              };
+
+              private void repeat() {
+                  if (ses == null) return;
+                  try { ses.setRepeatingRequest(build(0).build(), results, h); }
+                  catch (CameraAccessException | IllegalStateException | IllegalArgumentException e) { cb.onInfo("Camerafout: " + e.getMessage()); }
+              }
+
+              /** Slave: belichting (en eventueel kleur) van de master overnemen. */
+              void follow(Session.State s) {
+                  h.post(() -> {
+                      Session.State o = state;
+                      state = s;
+                      frameDuration = Math.max(NOMINAL * 9 / 10, Math.min(NOMINAL * 2, s.period));
+                      boolean change = o == null || o.color != s.color || Math.abs(o.exposure - s.exposure) > o.exposure / 50
+                              || Math.abs(o.iso - s.iso) > o.iso / 50 || o.boost != s.boost
+                              || (s.color && !close(o.gains, s.gains));
+                      if (change) repeat(); else state = o;
+                  });
+              }
+
+              private static boolean close(float[] a, float[] b) {
+                  for (int i = 0; i < a.length; i++) if (Math.abs(a[i] - b[i]) > 0.02f) return false;
+                  return true;
+              }
+
+              /** Slave: een enkel beeld langer laten duren, zodat alle volgende beelden later vallen. */
+              void delayOnce(long extra) {
+                  h.post(() -> {
+                      if (ses == null || !manual || state == null) return;
+                      try { ses.capture(build(extra).build(), results, h); }
+                      catch (CameraAccessException | IllegalStateException | IllegalArgumentException e) { cb.onInfo("Gelijkzetten mislukt: " + e.getMessage()); }
+                  });
+              }
+
+              /** x < 0: terug naar doorlopend scherpstellen. */
+              void focus(float x, float y) {
+                  h.post(() -> {
+                      focusX = x; focusY = y;
+                      if (ses == null) return;
+                      repeat();
+                      if (x < 0) return;
+                      try {
+                          CaptureRequest.Builder b = build(0);
+                          b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL);
+                          ses.capture(b.build(), results, h);
+                          b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START);
+                          ses.capture(b.build(), results, h);
+                      } catch (CameraAccessException | IllegalStateException | IllegalArgumentException e) { cb.onInfo("Scherpstellen mislukt: " + e.getMessage()); }
+                  });
+              }
+
+              // ------------------------------------------------------------------ beelden
+
+              private void onImage(ImageReader r) {
+                  if (closed) return;
+                  Image i;
+                  try { i = r.acquireNextImage(); } catch (IllegalStateException e) { return; }
+                  if (i == null) return;
+                  ring.addLast(i);
+                  while (ring.size() > KEEP) ring.removeFirst().close();
+                  serve();
+              }
+
+              /** Levert het beeld dat het dichtst bij ts (lokale cameratijd) ligt. */
+              void grab(long ts, Grab g) {
+                  h.post(() -> {
+                      if (closed) { g.onFail("camera gesloten"); return; }
+                      if (want != null) { g.onFail("vorige foto loopt nog"); return; }
+                      want = g; wantTs = ts;
+                      serve();
+                      h.postDelayed(() -> { if (want == g) { want = null; g.onFail("geen beeld op dat moment"); } }, 2000);
+                  });
+              }
+
+              private void serve() {
+                  if (want == null || ring.isEmpty() || ring.getLast().getTimestamp() < wantTs) return;
+                  Image best = null;
+                  for (Image i : ring)
+                      if (best == null || Math.abs(i.getTimestamp() - wantTs) < Math.abs(best.getTimestamp() - wantTs)) best = i;
+                  ring.remove(best);
+                  final Image im = best;
+                  final Grab g = want;
+                  want = null;
+                  copy.post(() -> {
+                      try {
+                          int w = im.getWidth(), hh = im.getHeight();
+                          long ts = im.getTimestamp();
+                          Image.Plane[] p = im.getPlanes();
+                          byte[] y = bytes(p[0]), u = bytes(p[1]), v = bytes(p[2]);
+                          int yr = p[0].getRowStride(), cr = p[1].getRowStride(), cp = p[1].getPixelStride();
+                          im.close();
+                          byte[] o = Core.nv21(y, yr, u, v, cr, cp, w, hh, rotation);
+                          boolean side = rotation % 180 != 0;
+                          g.onImage(o, side ? hh : w, side ? w : hh, ts);
+                      } catch (RuntimeException | OutOfMemoryError e) {
+                          try { im.close(); } catch (RuntimeException ignored) { }
+                          g.onFail("beeld verwerken mislukt: " + e);
+                      }
+                  });
+              }
+
+              private static byte[] bytes(Image.Plane p) {
+                  ByteBuffer b = p.getBuffer();
+                  byte[] a = new byte[b.remaining()];
+                  b.get(a);
+                  return a;
+              }
+          }
+          EINDE_BESTAND
+      - name: Bestand Core.java
+        run: |
+          mkdir -p src/nl/stereo/s20
+          cat > src/nl/stereo/s20/Core.java <<'EINDE_BESTAND'
+          package nl.stereo.s20;
+
+          import java.util.Arrays;
+
+          /** Rekenwerk zonder Android-afhankelijkheden (los te testen). */
+          final class Core {
+              private Core() {}
+
+              /** Verschil d teruggebracht tot (-p/2, p/2]. */
+              static long wrap(long d, long p) {
+                  long r = Math.floorMod(d, p);
+                  return r > p / 2 ? r - p : r;
+              }
+
+              /** Eerstvolgende beeldmoment op of na t, gegeven een bekend beeldmoment en de periode. */
+              static long nextFrame(long phase, long period, long t) {
+                  return t + Math.floorMod(phase - t, period);
+              }
+
+              /** Klokverschil bepalen zoals NTP: het monster met de kortste reistijd wint. */
+              static final class ClockSync {
+                  private static final int N = 64;
+                  private final long[] off = new long[N], rtt = new long[N];
+                  private int n;
+
+                  /** t1/t4: lokale verzend-/ontvangsttijd, t2/t3: ontvangst-/verzendtijd aan de overkant. */
+                  synchronized void add(long t1, long t2, long t3, long t4) {
+                      rtt[n % N] = (t4 - t1) - (t3 - t2);
+                      off[n % N] = ((t2 - t1) + (t3 - t4)) / 2;
+                      n++;
+                  }
+
+                  private int best() {
+                      int b = 0;
+                      for (int i = 1; i < Math.min(n, N); i++) if (rtt[i] < rtt[b]) b = i;
+                      return b;
+                  }
+
+                  synchronized boolean ready() { return n >= 8; }
+                  /** Tel dit op bij de lokale tijd om de tijd van de master te krijgen. */
+                  synchronized long offset() { return off[best()]; }
+                  synchronized long rtt() { return n == 0 ? 0 : rtt[best()]; }
+              }
+
+              /** Schuift de beeldmomenten van de slave naar die van de master door af en toe een beeld te verlengen. */
+              static final class PhaseControl {
+                  static final long DEADBAND = 700_000;
+                  private final long[] e = new long[5];
+                  private int n, pause;
+                  volatile long lastErr = Long.MAX_VALUE;
+
+                  /** @return extra duur (ns) voor een enkel beeld, of 0 als er niets hoeft te gebeuren. */
+                  long onFrame(long tsMaster, long phase, long period) {
+                      if (pause > 0) { pause--; return 0; }
+                      long w = wrap(tsMaster - phase, period);
+                      // rond een halve periode wisselt het teken: houd de reeks aan een kant
+                      if (n > 0 && Math.abs(w - e[0]) > period / 2) w += w < e[0] ? period : -period;
+                      e[n++] = w;
+                      if (n < e.length) return 0;
+                      n = 0;
+                      long[] s = e.clone();
+                      Arrays.sort(s);
+                      long err = wrap(s[2], period);
+                      lastErr = err;
+                      if (Math.abs(err) <= DEADBAND) return 0;
+                      pause = 14;
+                      return Math.floorMod(-err, period);
+                  }
+              }
+
+              /** Gemeten beeldperiode; overgeslagen beelden tellen niet mee. */
+              static final class Period {
+                  private long last, avg;
+
+                  long add(long ts, long nominal) {
+                      long d = ts - last;
+                      last = ts;
+                      if (avg == 0) avg = nominal;
+                      if (d > nominal * 9 / 10 && d < nominal * 11 / 10) avg += (d - avg) / 16;
+                      return avg;
+                  }
+              }
+
+              /** YUV_420_888-vlakken naar NV21, meteen rechtop gedraaid (rot = 0, 90, 180 of 270 met de klok mee). */
+              static byte[] nv21(byte[] y, int yRow, byte[] u, byte[] v, int cRow, int cPix, int w, int h, int rot) {
+                  byte[] o = new byte[w * h * 3 / 2];
+                  plane(y, yRow, 1, w, h, rot, o, 0, 1);
+                  plane(v, cRow, cPix, w / 2, h / 2, rot, o, w * h, 2);
+                  plane(u, cRow, cPix, w / 2, h / 2, rot, o, w * h + 1, 2);
+                  return o;
+              }
+
+              private static void plane(byte[] s, int row, int pix, int w, int h, int rot, byte[] o, int base, int step) {
+                  for (int j = 0; j < h; j++) {
+                      int p = j * row, q, dq;
+                      switch (rot) {
+                          case 90:  q = h - 1 - j;               dq = h;  break;
+                          case 180: q = (h - 1 - j) * w + w - 1; dq = -1; break;
+                          case 270: q = (w - 1) * h + j;         dq = -h; break;
+                          default:  q = j * w;                   dq = 1;
+                      }
+                      q = base + q * step;
+                      dq *= step;
+                      for (int i = 0; i < w; i++) { o[q] = s[p]; p += pix; q += dq; }
+                  }
+              }
+          }
+          EINDE_BESTAND
+      - name: Bestand Links.java (deel 1)
+        run: |
+          mkdir -p src/nl/stereo/s20
+          cat > src/nl/stereo/s20/Links.java <<'EINDE_BESTAND'
+          package nl.stereo.s20;
+
+          import android.app.PendingIntent;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.hardware.usb.UsbAccessory;
+          import android.hardware.usb.UsbConstants;
+          import android.hardware.usb.UsbDevice;
+          import android.hardware.usb.UsbDeviceConnection;
+          import android.hardware.usb.UsbEndpoint;
+          import android.hardware.usb.UsbInterface;
+          import android.hardware.usb.UsbManager;
+          import android.net.wifi.WifiManager;
+          import android.os.ParcelFileDescriptor;
+
+          import java.io.Closeable;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.DatagramPacket;
+          import java.net.DatagramSocket;
+          import java.net.InetAddress;
+          import java.net.InetSocketAddress;
+          import java.net.InterfaceAddress;
+          import java.net.NetworkInterface;
+          import java.net.ServerSocket;
+          import java.net.Socket;
+          import java.net.SocketTimeoutException;
+          import java.nio.charset.StandardCharsets;
+          import java.util.Collections;
+          import java.util.HashSet;
+          import java.util.Set;
+
+          /** Zoekt de andere telefoon via USB (Android Open Accessory) of wifi en levert dan twee streams. */
+          final class Links implements Runnable {
+              interface Cb {
+                  void onStreams(InputStream in, OutputStream out, Closeable res);
+                  boolean connected();
+                  void onLinkInfo(String s);
+              }
+
+              private static final int TCP = 47820, UDP = 47821, USB_BUF = 16384;
+              private static final byte[] CALL = "StereoS20-master-1".getBytes(StandardCharsets.UTF_8);
+              /** Volgorde volgens AOA: fabrikant, model, omschrijving, versie, uri, serienummer. */
+              private static final String[] ID = {"StereoS20", "StereoS20", "Stereofoto met twee telefoons", "1", "", "1"};
+
+              private final Context ctx;
+              private final UsbManager usb;
+              private final boolean wifi, master;
+              private final Cb cb;
+              private final Set<String> asked = new HashSet<>();
+              private final Set<String> switched = new HashSet<>();
+              private volatile boolean stop;
+              private volatile ServerSocket server;
+
+              Links(Context c, boolean wifi, boolean master, Cb cb) {
+                  ctx = c.getApplicationContext();
+                  usb = (UsbManager) ctx.getSystemService(Context.USB_SERVICE);
+                  this.wifi = wifi; this.master = master; this.cb = cb;
+              }
+
+              void stop() {
+                  stop = true;
+                  ServerSocket s = server;
+                  if (s != null) try { s.close(); } catch (IOException ignored) { }
+              }
+
+              @Override public void run() {
+                  while (!stop) {
+                      try {
+                          if (!cb.connected()) {
+                              if (!wifi) tryUsb();
+                              else if (master) wifiMaster();
+                              else wifiSlave();
+                          }
+                      } catch (Exception e) {
+                          cb.onLinkInfo("Verbinden lukt nog niet: " + e.getMessage());
+                      }
+                      sleep(700);
+                  }
+              }
+
+              private static void sleep(long ms) {
+                  try { Thread.sleep(ms); } catch (InterruptedException ignored) { }
+              }
+
+              // ------------------------------------------------------------------ USB
+
+              private PendingIntent permission() {
+                  Intent i = new Intent("nl.stereo.s20.USB").setPackage(ctx.getPackageName());
+                  int f = android.os.Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
+                  return PendingIntent.getBroadcast(ctx, 0, i, f);
+              }
+
+              private void tryUsb() throws IOException {
+                  UsbAccessory[] acc = usb.getAccessoryList();
+                  if (acc != null && acc.length > 0) {
+                      UsbAccessory a = acc[0];
+                      if (!ID[1].equals(a.getModel())) { cb.onLinkInfo("Er hangt een ander USB-apparaat aan"); return; }
+                      if (!usb.hasPermission(a)) {
+                          if (asked.add("accessory")) usb.requestPermission(a, permission());
+                          cb.onLinkInfo("Geef toestemming voor USB (deze telefoon)");
+                          return;
+                      }
+                      openAccessory(a);
+                      return;
+                  }
+                  asked.remove("accessory");
+
+                  if (usb.getDeviceList().isEmpty()) {
+                      asked.clear();
+                      switched.clear();
+                      cb.onLinkInfo("Wachten op de USB-kabel en de andere telefoon…");
+                      return;
+                  }
+                  for (UsbDevice d : usb.getDeviceList().values()) {
+                      boolean ready = d.getVendorId() == 0x18D1 && (d.getProductId() == 0x2D00 || d.getProductId() == 0x2D01);
+                      if (!usb.hasPermission(d)) {
+                          if (asked.add(d.getDeviceName())) usb.requestPermission(d, permission());
+                          cb.onLinkInfo("Geef toestemming voor USB (deze telefoon)");
+                          return;
+                      }
+                      if (ready) { openHost(d); return; }
+                      if (switched.add(d.getDeviceName())) {
+                          cb.onLinkInfo("Andere telefoon gevonden, omschakelen…");
+                          if (!switchToAccessory(d)) cb.onLinkInfo("Dit USB-apparaat kan niet meedoen");
+                          sleep(2500);
+                          return;
+                      }
+                  }
+                  cb.onLinkInfo("Geen reactie. Haal de kabel los en steek hem opnieuw in");
+              }
+
+              /** Vraagt de andere telefoon om in accessoire-modus opnieuw aan te melden. */
+              private boolean switchToAccessory(UsbDevice d) {
+                  UsbDeviceConnection c = usb.openDevice(d);
+                  if (c == null) return false;
+                  try {
+                      byte[] v = new byte[2];
+                      if (c.controlTransfer(0xC0, 51, 0, 0, v, 2, 1000) < 2 || (v[0] | v[1]) == 0) return false;
+                      for (int i = 0; i < ID.length; i++) {
+                          byte[] s = (ID[i] + "\0").getBytes(StandardCharsets.UTF_8);
+                          if (c.controlTransfer(0x40, 52, 0, i, s, s.length, 1000) < 0) return false;
+                      }
+                      return c.controlTransfer(0x40, 53, 0, 0, null, 0, 1000) >= 0;
+                  } finally { c.close(); }
+              }
+
+              private void openAccessory(UsbAccessory a) throws IOException {
+                  final ParcelFileDescriptor p = usb.openAccessory(a);
+                  if (p == null) throw new IOException("USB is nog bezet, steek de kabel opnieuw in");
+                  cb.onStreams(new FileInputStream(p.getFileDescriptor()),
+                          new Chunks(new FileOutputStream(p.getFileDescriptor())), p);
+              }
+
+              private void openHost(UsbDevice d) throws IOException {
+                  UsbInterface f = null;
+                  UsbEndpoint in = null, out = null;
+                  for (int i = 0; i < d.getInterfaceCount() && f == null; i++) {
+                      UsbInterface t = d.getInterface(i);
+                      if (t.getInterfaceClass() != 255 || t.getInterfaceSubclass() != 255) continue;
+                      in = out = null;
+                      for (int k = 0; k < t.getEndpointCount(); k++) {
+                          UsbEndpoint e = t.getEndpoint(k);
+                          if (e.getType() != UsbConstants.USB_ENDPOINT_XFER_BULK) continue;
+                          if (e.getDirection() == UsbConstants.USB_DIR_IN) in = e; else out = e;
+                      }
+                      if (in != null && out != null) f = t;
+                  }
+                  if (f == null) throw new IOException("geen gegevenskanaal gevonden");
+                  final UsbDeviceConnection c = usb.openDevice(d);
+                  if (c == null) throw new IOException("USB openen mislukt");
+                  if (!c.claimInterface(f, true)) { c.close(); throw new IOException("USB is bezet"); }
+                  final UsbEndpoint ein = in, eout = out;
+                  final boolean[] closed = {false};
+                  InputStream is = new InputStream() {
+                      @Override public int read() throws IOException { throw new IOException("alleen in blokken"); }
+                      @Override public int read(byte[] b, int o, int l) throws IOException {
+                          int errors = 0;
+                          while (!closed[0]) {
+                              long t = System.nanoTime();
+                              int n = c.bulkTransfer(ein, b, o, l, 1000);
+                              if (n > 0) return n;
+                              // direct een fout (geen time-out): de kabel is waarschijnlijk los
+                              if (n < 0 && System.nanoTime() - t < 500_000_000L) {
+                                  if (++errors > 5) return -1;
+                                  sleep(20);
+                              } else errors = 0;
+                          }
+                          return -1;
+                      }
+                  };
+                  OutputStream os = new OutputStream() {
+                      @Override public void write(int b) throws IOException { write(new byte[]{(byte) b}, 0, 1); }
+                      @Override public void write(byte[] b, int o, int l) throws IOException {
+                          while (l > 0) {
+                              int n = closed[0] ? -1 : c.bulkTransfer(eout, b, o, l, 3000);
+                              if (n <= 0) throw new IOException("USB-fout");
+                              o += n; l -= n;
+                          }
+                      }
+                  };
+                  cb.onStreams(is, new Chunks(os), new Closeable() {
+                      @Override public void close() { closed[0] = true; c.close(); }
+                  });
+              }
+
+              /**
+               * Knipt de uitvoer in blokken die nooit een veelvoud van 512 bytes zijn. Elk blok eindigt dan
+               * met een kort USB-pakket, zodat de ontvanger het meteen krijgt en niet blijft wachten.
+               */
+              static final class Chunks extends OutputStream {
+                  private final OutputStream o;
+                  Chunks(OutputStream o) { this.o = o; }
+                  @Override public void write(int b) throws IOException { o.write(new byte[]{(byte) b}, 0, 1); }
+                  @Override public void write(byte[] b, int p, int l) throws IOException {
+                      while (l > 0) {
+                          int n = Math.min(l, USB_BUF - 1);
+                          if (n % 512 == 0) n--;
+                          o.write(b, p, n);
+                          p += n; l -= n;
+                      }
+                  }
+                  @Override public void flush() throws IOException { o.flush(); }
+              }
+
+              // ------------------------------------------------------------------ wifi
+
+              private void deliver(final Socket s) throws IOException {
+          EINDE_BESTAND
+      - name: Bestand Links.java (deel 2)
+        run: |
+          mkdir -p src/nl/stereo/s20
+          cat >> src/nl/stereo/s20/Links.java <<'EINDE_BESTAND'
+                  s.setTcpNoDelay(true);
+                  cb.onStreams(s.getInputStream(), s.getOutputStream(), s);
+              }
+
+              private void wifiMaster() throws IOException {
+                  cb.onLinkInfo("Wifi: wachten op de slave…");
+                  try (ServerSocket ss = new ServerSocket(); DatagramSocket u = new DatagramSocket()) {
+                      server = ss;
+                      ss.setReuseAddress(true);
+                      ss.bind(new InetSocketAddress(TCP));
+                      ss.setSoTimeout(800);
+                      u.setBroadcast(true);
+                      while (!stop) {
+                          for (NetworkInterface n : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                              if (!n.isUp() || n.isLoopback()) continue;
+                              for (InterfaceAddress a : n.getInterfaceAddresses()) {
+                                  if (a.getBroadcast() == null) continue;
+                                  try { u.send(new DatagramPacket(CALL, CALL.length, a.getBroadcast(), UDP)); }
+                                  catch (IOException ignored) { }
+                              }
+                          }
+                          try { deliver(ss.accept()); return; }
+                          catch (SocketTimeoutException ignored) { }
+                      }
+                  } finally { server = null; }
+              }
+
+              private void wifiSlave() throws IOException {
+                  cb.onLinkInfo("Wifi: zoeken naar de master…");
+                  WifiManager w = (WifiManager) ctx.getSystemService(Context.WIFI_SERVICE);
+                  WifiManager.MulticastLock l = w.createMulticastLock("s20");
+                  l.acquire();
+                  InetAddress from = null;
+                  try (DatagramSocket u = new DatagramSocket(null)) {
+                      u.setReuseAddress(true);
+                      u.bind(new InetSocketAddress(UDP));
+                      u.setSoTimeout(1500);
+                      DatagramPacket p = new DatagramPacket(new byte[64], 64);
+                      u.receive(p);
+                      if (new String(p.getData(), 0, p.getLength(), StandardCharsets.UTF_8)
+                              .equals(new String(CALL, StandardCharsets.UTF_8))) from = p.getAddress();
+                  } catch (SocketTimeoutException ignored) {
+                  } finally { l.release(); }
+                  if (from == null || stop) return;
+                  Socket s = new Socket();
+                  try { s.connect(new InetSocketAddress(from, TCP), 2000); }
+                  catch (IOException e) { s.close(); throw e; }
+                  deliver(s);
+              }
+          }
+          EINDE_BESTAND
+      - name: Bestand MainActivity.java (deel 1)
+        run: |
+          mkdir -p src/nl/stereo/s20
+          cat > src/nl/stereo/s20/MainActivity.java <<'EINDE_BESTAND'
+          package nl.stereo.s20;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.ContentValues;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.graphics.Bitmap;
+          import android.graphics.BitmapFactory;
+          import android.graphics.Canvas;
+          import android.graphics.Color;
+          import android.graphics.ImageFormat;
+          import android.graphics.Rect;
+          import android.graphics.SurfaceTexture;
+          import android.graphics.YuvImage;
+          import android.graphics.drawable.GradientDrawable;
+          import android.hardware.camera2.CaptureResult;
+          import android.hardware.camera2.TotalCaptureResult;
+          import android.hardware.camera2.params.ColorSpaceTransform;
+          import android.hardware.camera2.params.RggbChannelVector;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.provider.MediaStore;
+          import android.view.Gravity;
+          import android.view.KeyEvent;
+          import android.view.MotionEvent;
+          import android.view.TextureView;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.WindowManager;
+          import android.widget.Button;
+          import android.widget.CheckBox;
+          import android.widget.FrameLayout;
+          import android.widget.ImageView;
+          import android.widget.LinearLayout;
+          import android.widget.RadioButton;
+          import android.widget.RadioGroup;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.Closeable;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.text.SimpleDateFormat;
+          import java.util.Date;
+          import java.util.Locale;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+
+          public final class MainActivity extends Activity implements Links.Cb, Session.Cb, Cam.Cb {
+              private static final int MP = ViewGroup.LayoutParams.MATCH_PARENT, WC = ViewGroup.LayoutParams.WRAP_CONTENT;
+
+              private final Handler ui = new Handler(Looper.getMainLooper());
+              private final ExecutorService io = Executors.newSingleThreadExecutor();
+              private SharedPreferences prefs;
+
+              private boolean inCamera, master, wifi, masterRight, color;
+              private volatile Cam cam;
+              private volatile Session session;
+              private Links links;
+              private TextureView view;
+              private TextView status, focusMark;
+              private Button shutter;
+              private ImageView review;
+              private FrameLayout root;
+
+              private volatile String linkInfo = "", camInfo = "";
+              private volatile long phase, period = Cam.NOMINAL;
+              private volatile Core.Period periodMeter = new Core.Period();
+              private volatile Session.State remote;
+              private volatile Core.PhaseControl control = new Core.PhaseControl();
+              private volatile long slaveErr = Long.MAX_VALUE, slaveRtt;
+              private volatile boolean slaveReady;
+              private int frames;
+
+              // lopende opname (alleen op de UI-thread)
+              private int shotId;
+              private boolean busy;
+              private byte[] mine, theirs;
+              private long mineTs, theirsTs;
+
+              // ------------------------------------------------------------------ levensloop
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  prefs = getSharedPreferences("s20", MODE_PRIVATE);
+                  showStart();
+              }
+
+              @Override protected void onStart() {
+                  super.onStart();
+                  if (inCamera) { startLink(); if (view.isAvailable()) startCamera(); }
+              }
+
+              @Override protected void onStop() {
+                  stopAll();
+                  super.onStop();
+              }
+
+              @Override public void onBackPressed() {
+                  if (review != null) closeReview();
+                  else if (inCamera) { stopAll(); inCamera = false; showStart(); }
+                  else super.onBackPressed();
+              }
+
+              private void stopAll() {
+                  if (links != null) links.stop();
+                  links = null;
+                  Session s = session;
+                  session = null;
+                  if (s != null) new Thread(() -> s.close("gestopt")).start();
+                  if (cam != null) cam.close();
+                  cam = null;
+                  remote = null;
+                  slaveReady = false;
+                  busy = false;
+                  mine = theirs = null;
+              }
+
+              // ------------------------------------------------------------------ startscherm
+
+              private int dp(float v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+
+              private TextView text(String s, float size, int col) {
+                  TextView t = new TextView(this);
+                  t.setText(s); t.setTextSize(size); t.setTextColor(col);
+                  return t;
+              }
+
+              private RadioGroup choice(LinearLayout p, String title, String a, String b, boolean second) {
+                  TextView t = text(title, 16, 0xFF9DB8D2);
+                  t.setPadding(0, dp(20), 0, dp(4));
+                  p.addView(t);
+                  RadioGroup g = new RadioGroup(this);
+                  String[] s = {a, b};
+                  for (int i = 0; i < 2; i++) {
+                      RadioButton r = new RadioButton(this);
+                      r.setId(i + 1); r.setText(s[i]); r.setTextSize(18); r.setTextColor(Color.WHITE);
+                      r.setMinHeight(dp(48));
+                      g.addView(r);
+                  }
+                  g.check(second ? 2 : 1);
+                  p.addView(g);
+                  return g;
+              }
+
+              private void showStart() {
+                  LinearLayout p = new LinearLayout(this);
+                  p.setOrientation(LinearLayout.VERTICAL);
+                  p.setPadding(dp(24), dp(48), dp(24), dp(24));
+                  p.addView(text("Stereo S20", 30, Color.WHITE));
+                  p.addView(text("Zet de ene telefoon op master en de andere op slave.", 16, 0xFFCCCCCC));
+                  RadioGroup role = choice(p, "Deze telefoon is", "Master (hier druk je af)", "Slave (volgt de master)", prefs.getBoolean("slave", false));
+                  RadioGroup side = choice(p, "De master staat, van achter de telefoons gezien", "Rechts", "Links", prefs.getBoolean("left", false));
+                  RadioGroup link = choice(p, "Verbinding (op beide gelijk)", "USB-kabel", "Wifi of hotspot", prefs.getBoolean("wifi", false));
+                  CheckBox col = new CheckBox(this);
+                  col.setText("Kleur van de master overnemen (proef)");
+                  col.setTextColor(Color.WHITE); col.setTextSize(16);
+                  col.setChecked(prefs.getBoolean("color", false));
+                  LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(MP, WC);
+                  cl.topMargin = dp(16);
+                  p.addView(col, cl);
+                  Button go = new Button(this);
+                  go.setText("Start"); go.setTextSize(20);
+                  LinearLayout.LayoutParams gl = new LinearLayout.LayoutParams(MP, dp(64));
+                  gl.topMargin = dp(24);
+                  p.addView(go, gl);
+                  go.setOnClickListener(v -> {
+                      master = role.getCheckedRadioButtonId() == 1;
+                      masterRight = side.getCheckedRadioButtonId() == 1;
+                      wifi = link.getCheckedRadioButtonId() == 2;
+                      color = col.isChecked();
+                      prefs.edit().putBoolean("slave", !master).putBoolean("left", !masterRight).putBoolean("wifi", wifi).putBoolean("color", color).apply();
+                      if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) showCamera();
+                      else requestPermissions(new String[]{Manifest.permission.CAMERA}, 1);
+                  });
+                  ScrollView s = new ScrollView(this);
+                  s.setBackgroundColor(0xFF14181D);
+                  s.addView(p);
+                  setContentView(s);
+              }
+
+              @Override public void onRequestPermissionsResult(int c, String[] p, int[] r) {
+                  super.onRequestPermissionsResult(c, p, r);
+                  if (r.length > 0 && r[0] == PackageManager.PERMISSION_GRANTED) showCamera();
+                  else toast("Zonder cameratoestemming werkt de app niet");
+              }
+
+              // ------------------------------------------------------------------ camerascherm
+
+              private void showCamera() {
+                  inCamera = true;
+                  root = new FrameLayout(this);
+                  root.setBackgroundColor(Color.BLACK);
+                  view = new TextureView(this);
+                  int w = getResources().getDisplayMetrics().widthPixels;
+                  FrameLayout.LayoutParams vl = new FrameLayout.LayoutParams(w, w * 4 / 3, Gravity.TOP);
+                  vl.topMargin = dp(96);
+                  root.addView(view, vl);
+
+                  status = text("", 14, Color.WHITE);
+                  status.setPadding(dp(16), dp(32), dp(16), 0);
+                  root.addView(status, new FrameLayout.LayoutParams(MP, WC, Gravity.TOP));
+
+                  focusMark = text("+", 40, 0xFFFFC107);
+                  focusMark.setVisibility(View.GONE);
+                  root.addView(focusMark, new FrameLayout.LayoutParams(WC, WC));
+
+                  if (master) {
+                      view.setOnTouchListener((v, e) -> {
+                          if (e.getAction() == MotionEvent.ACTION_DOWN) focusAt(e.getX() / v.getWidth(), e.getY() / v.getHeight());
+                          return true;
+                      });
+                      shutter = new Button(this);
+                      shutter.setContentDescription("Foto maken");
+                      GradientDrawable g = new GradientDrawable();
+                      g.setShape(GradientDrawable.OVAL);
+                      g.setColor(Color.WHITE);
+                      g.setStroke(dp(5), 0xFFE8590C);
+                      shutter.setBackground(g);
+                      shutter.setOnClickListener(v -> shoot());
+                      FrameLayout.LayoutParams sl = new FrameLayout.LayoutParams(dp(84), dp(84), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+                      sl.bottomMargin = dp(40);
+                      root.addView(shutter, sl);
+                      Button af = new Button(this);
+                      af.setText("AF auto");
+                      af.setOnClickListener(v -> focusAt(-1, -1));
+                      FrameLayout.LayoutParams al = new FrameLayout.LayoutParams(WC, dp(52), Gravity.BOTTOM | Gravity.START);
+                      al.leftMargin = dp(16); al.bottomMargin = dp(56);
+                      root.addView(af, al);
+                  } else {
+          EINDE_BESTAND
+      - name: Bestand MainActivity.java (deel 2)
+        run: |
+          mkdir -p src/nl/stereo/s20
+          cat >> src/nl/stereo/s20/MainActivity.java <<'EINDE_BESTAND'
+                      TextView t = text("SLAVE\nBedien alles op de master", 20, Color.WHITE);
+                      t.setGravity(Gravity.CENTER);
+                      FrameLayout.LayoutParams tl = new FrameLayout.LayoutParams(MP, WC, Gravity.BOTTOM);
+                      tl.bottomMargin = dp(56);
+                      root.addView(t, tl);
+                  }
+                  setContentView(root);
+                  view.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+                      @Override public void onSurfaceTextureAvailable(SurfaceTexture s, int a, int b) { startCamera(); }
+                      @Override public void onSurfaceTextureSizeChanged(SurfaceTexture s, int a, int b) { }
+                      @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture s) { return true; }
+                      @Override public void onSurfaceTextureUpdated(SurfaceTexture s) { }
+                  });
+                  startLink();
+                  tick();
+              }
+
+              private void startCamera() {
+                  if (cam != null || !inCamera) return;
+                  Cam c = new Cam(this, master, this);
+                  periodMeter = new Core.Period();
+                  control = new Core.PhaseControl();
+                  phase = 0;
+                  camInfo = "";
+                  try { c.prepare(view.getSurfaceTexture()); cam = c; c.open(); }
+                  catch (Exception e) { cam = null; c.close(); camInfo = "Camera start niet: " + e.getMessage(); }
+              }
+
+              private void startLink() {
+                  if (links != null) return;
+                  links = new Links(this, wifi, master, this);
+                  new Thread(links, "s20-verbinding").start();
+              }
+
+              private void tick() {
+                  if (!inCamera || isDestroyed()) return;
+                  Session s = session;
+                  StringBuilder t = new StringBuilder(master ? "MASTER · " : "SLAVE · ");
+                  boolean ok = false;
+                  if (s == null || !s.peerOk) t.append(linkInfo);
+                  else {
+                      long err = master ? slaveErr : control.lastErr, rtt = master ? slaveRtt : s.clock.rtt();
+                      ok = master ? slaveReady : s.clock.ready();
+                      if (!ok) t.append("verbonden, slave start op…");
+                      else if (err == Long.MAX_VALUE) t.append("verbonden, gelijkzetten…");
+                      else t.append(String.format(Locale.GERMANY, "verbonden\nBeelden lopen %.1f ms uiteen (meetfout tot %.1f ms)", Math.abs(err) / 1e6, rtt / 2e6));
+                  }
+                  Cam c = cam;
+                  t.append('\n').append(camInfo.isEmpty() && c != null ? c.details : camInfo);
+                  status.setText(t);
+                  status.setTextColor(ok ? 0xFFB7F0B1 : 0xFFFFD9A0);
+                  if (shutter != null) shutter.setAlpha(ok && !busy ? 1f : 0.35f);
+                  ui.removeCallbacks(ticker);
+                  ui.postDelayed(ticker, 300);
+              }
+              private final Runnable ticker = this::tick;
+
+              private void toast(String s) { ui.post(() -> Toast.makeText(this, s, Toast.LENGTH_LONG).show()); }
+
+              @Override public boolean onKeyDown(int k, KeyEvent e) {
+                  if (inCamera && master && (k == KeyEvent.KEYCODE_VOLUME_DOWN || k == KeyEvent.KEYCODE_VOLUME_UP)) {
+                      if (e.getRepeatCount() == 0) shoot();
+                      return true;
+                  }
+                  return super.onKeyDown(k, e);
+              }
+
+              private void focusAt(float x, float y) {
+                  Cam c = cam;
+                  Session s = session;
+                  if (c != null) c.focus(x, y);
+                  if (s != null) post(() -> s.sendFocus(x, y));
+                  focusMark.setVisibility(x < 0 ? View.GONE : View.VISIBLE);
+                  focusMark.setX(view.getX() + x * view.getWidth() - dp(12));
+                  focusMark.setY(view.getY() + y * view.getHeight() - dp(27));
+              }
+
+              // ------------------------------------------------------------------ opname
+
+              private void shoot() {
+                  Cam c = cam;
+                  Session s = session;
+                  if (busy || review != null) return;
+                  if (c == null || !c.running) { toast("De camera is nog niet klaar"); return; }
+                  if (s == null || !s.peerOk || !slaveReady) { toast("De slave is nog niet klaar"); return; }
+                  busy = true;
+                  mine = theirs = null;
+                  int id = ++shotId;
+                  long t = Core.nextFrame(phase, period, c.now() + 20_000_000L);
+                  post(() -> s.sendShoot(id, t));
+                  c.grab(t, new Cam.Grab() {
+                      @Override public void onImage(byte[] n, int w, int h, long ts) {
+                          byte[] j = jpeg(n, w, h);
+                          ui.post(() -> { if (id == shotId && busy) { mine = j; mineTs = ts; finish(); } });
+                      }
+                      @Override public void onFail(String why) { ui.post(() -> failed(id, "Master: " + why)); }
+                  });
+                  ui.postDelayed(() -> failed(id, "De foto van de slave kwam niet aan"), 20000);
+              }
+
+              private static byte[] jpeg(byte[] nv21, int w, int h) {
+                  ByteArrayOutputStream o = new ByteArrayOutputStream(8 << 20);
+                  new YuvImage(nv21, ImageFormat.NV21, w, h, null).compressToJpeg(new Rect(0, 0, w, h), 95, o);
+                  return o.toByteArray();
+              }
+
+              private void failed(int id, String why) {
+                  if (id != shotId || !busy) return;
+                  busy = false;
+                  byte[] m = mine;
+                  mine = theirs = null;
+                  toast(why + (m != null ? ". De foto van de master is wel bewaard." : ""));
+                  if (m != null) io.execute(() -> {
+                      try { save(stamp() + "_alleen_master.jpg", m); } catch (IOException e) { toast("Opslaan mislukt: " + e.getMessage()); }
+                  });
+              }
+
+              private static String stamp() { return "S20_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()); }
+
+              private void finish() {
+                  if (mine == null || theirs == null) return;
+                  byte[] l = masterRight ? theirs : mine, r = masterRight ? mine : theirs;
+                  double ms = Math.abs(theirsTs - mineTs) / 1e6;
+                  Session s = session;
+                  double unsure = s == null ? 0 : slaveRtt / 2e6;
+                  mine = theirs = null;
+                  io.execute(() -> {
+                      try {
+                          String n = stamp();
+                          save(n + "_L.jpg", l);
+                          save(n + "_R.jpg", r);
+                          Bitmap a = BitmapFactory.decodeByteArray(l, 0, l.length), b = BitmapFactory.decodeByteArray(r, 0, r.length);
+                          int h = Math.min(a.getHeight(), b.getHeight());
+                          Bitmap sbs = Bitmap.createBitmap(a.getWidth() + b.getWidth(), h, Bitmap.Config.ARGB_8888);
+                          Canvas c = new Canvas(sbs);
+                          c.drawBitmap(a, 0, 0, null);
+                          c.drawBitmap(b, a.getWidth(), 0, null);
+                          ByteArrayOutputStream o = new ByteArrayOutputStream(16 << 20);
+                          sbs.compress(Bitmap.CompressFormat.JPEG, 95, o);
+                          sbs.recycle();
+                          save(n + "_sbs.jpg", o.toByteArray());
+                          Bitmap sa = Bitmap.createScaledBitmap(a, a.getWidth() * 1440 / a.getHeight(), 1440, true);
+                          Bitmap sb = Bitmap.createScaledBitmap(b, b.getWidth() * 1440 / b.getHeight(), 1440, true);
+                          a.recycle(); b.recycle();
+                          String msg = String.format(Locale.GERMANY, "Bewaard in Pictures/StereoS20\nTijdsverschil %.1f ms (meetfout tot %.1f ms)", ms, unsure);
+                          ui.post(() -> { busy = false; showReview(sa, sb, msg); });
+                      } catch (Exception | OutOfMemoryError e) {
+                          ui.post(() -> busy = false);
+                          toast("Opslaan mislukt: " + e);
+                      }
+                  });
+              }
+
+              private void save(String name, byte[] data) throws IOException {
+                  ContentValues v = new ContentValues();
+                  v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                  v.put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg");
+                  v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/StereoS20");
+                  Uri u = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
+                  if (u == null) throw new IOException("geen toegang tot de galerij");
+                  try (OutputStream o = getContentResolver().openOutputStream(u)) { o.write(data); }
+              }
+
+              /** Wisselt links en rechts snel af: zo zie je meteen of er diepte in zit. */
+              private void showReview(Bitmap l, Bitmap r, String msg) {
+                  if (!inCamera || review != null) return;
+                  ImageView i = new ImageView(this);
+                  i.setBackgroundColor(Color.BLACK);
+                  i.setImageBitmap(l);
+                  i.setOnClickListener(v -> closeReview());
+                  review = i;
+                  root.addView(i, new FrameLayout.LayoutParams(MP, MP));
+                  TextView t = text(msg + "\nTik om verder te gaan", 16, Color.WHITE);
+                  t.setPadding(dp(16), dp(36), dp(16), dp(12));
+                  t.setBackgroundColor(0x99000000);
+                  t.setTag("review");
+                  root.addView(t, new FrameLayout.LayoutParams(MP, WC, Gravity.TOP));
+                  ui.postDelayed(new Runnable() {
+                      boolean right;
+                      @Override public void run() {
+                          if (review != i) return;
+                          right = !right;
+                          i.setImageBitmap(right ? r : l);
+                          ui.postDelayed(this, 220);
+                      }
+                  }, 220);
+              }
+
+              private void closeReview() {
+                  if (review == null) return;
+                  root.removeView(review);
+                  View t = root.findViewWithTag("review");
+                  if (t != null) root.removeView(t);
+                  review = null;
+              }
+
+              // ------------------------------------------------------------------ Links.Cb
+
+              @Override public void onStreams(InputStream in, OutputStream out, Closeable res) {
+                  if (links == null) { try { res.close(); } catch (IOException ignored) { } return; }
+                  Session s = new Session(in, out, res, master ? Session.MASTER : Session.SLAVE, this);
+                  slaveReady = false;
+                  slaveErr = Long.MAX_VALUE;
+                  control = new Core.PhaseControl();
+                  linkInfo = "Kabel of wifi werkt, wachten op de app op de andere telefoon…";
+                  session = s;
+                  s.start();
+              }
+
+              @Override public boolean connected() { Session s = session; return s != null && !s.isClosed(); }
+              @Override public void onLinkInfo(String s) { linkInfo = s; }
+
+              // ------------------------------------------------------------------ Cam.Cb
+
+              @Override public void onInfo(String s) { camInfo = s; }
+          EINDE_BESTAND
+      - name: Bestand MainActivity.java (deel 3)
+        run: |
+          mkdir -p src/nl/stereo/s20
+          cat >> src/nl/stereo/s20/MainActivity.java <<'EINDE_BESTAND'
+
+              @Override public void onFrame(long ts, TotalCaptureResult r) {
+                  Session s = session;
+                  frames++;
+                  if (master) {
+                      phase = ts;
+                      period = periodMeter.add(ts, Cam.NOMINAL);
+                      if (s == null || !s.peerOk || frames % 6 != 0) return;
+                      Session.State st = new Session.State();
+                      Long e = r.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+                      Integer iso = r.get(CaptureResult.SENSOR_SENSITIVITY), boost = r.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST);
+                      st.phase = ts;
+                      st.period = period;
+                      st.exposure = e == null || iso == null ? 0 : e;
+                      st.iso = iso == null ? 0 : iso;
+                      st.boost = boost == null ? 100 : boost;
+                      RggbChannelVector g = r.get(CaptureResult.COLOR_CORRECTION_GAINS);
+                      ColorSpaceTransform m = r.get(CaptureResult.COLOR_CORRECTION_TRANSFORM);
+                      if (color && g != null && m != null) {
+                          st.color = true;
+                          g.copyTo(st.gains, 0);
+                          m.copyElements(st.matrix, 0);
+                      }
+                      post(() -> s.sendState(st));
+                  } else {
+                      Session.State st = remote;
+                      Cam c = cam;
+                      if (s == null || !s.peerOk || !s.clock.ready() || st == null || c == null) return;
+                      long extra = control.onFrame(ts + s.clock.offset(), st.phase, st.period);
+                      if (extra > 0) c.delayOnce(extra);
+                      if (frames % 10 == 0) {
+                          long err = control.lastErr, rtt = s.clock.rtt();
+                          post(() -> s.sendStatus(err, rtt, true));
+                      }
+                  }
+              }
+
+              /** Verzenden nooit op de camerathread: een volle USB-buffer zou de camera ophouden. */
+              private final ExecutorService sender = Executors.newSingleThreadExecutor();
+              private void post(Runnable r) { sender.execute(r); }
+
+              // ------------------------------------------------------------------ Session.Cb
+
+              @Override public long now() { Cam c = cam; return c != null ? c.now() : android.os.SystemClock.elapsedRealtimeNanos(); }
+
+              @Override public void onPeer(int role, int version) {
+                  if (version != Session.VERSION) linkInfo = "De telefoons hebben een verschillende versie van de app";
+                  else if (role == (master ? Session.MASTER : Session.SLAVE)) linkInfo = "Beide telefoons staan op " + (master ? "master" : "slave") + ". Ga op een ervan terug en kies de andere rol";
+              }
+
+              @Override public void onState(Session.State s) {
+                  if (master) return;
+                  remote = s;
+                  Cam c = cam;
+                  if (c != null) c.follow(s);
+              }
+
+              @Override public void onFocus(float x, float y) { Cam c = cam; if (!master && c != null) c.focus(x, y); }
+
+              @Override public void onShoot(int id, long t) {
+                  Session s = session;
+                  Cam c = cam;
+                  if (master || s == null) return;
+                  if (c == null || !c.running) { post(() -> s.sendFail(id, "camera niet klaar")); return; }
+                  long off = s.clock.offset();
+                  c.grab(t - off, new Cam.Grab() {
+                      @Override public void onImage(byte[] n, int w, int h, long ts) {
+                          byte[] j = jpeg(n, w, h);
+                          io.execute(() -> s.sendPhoto(id, ts + off, j));
+                      }
+                      @Override public void onFail(String why) { post(() -> s.sendFail(id, why)); }
+                  });
+              }
+
+              @Override public void onPhoto(int id, long ts, byte[] j) {
+                  ui.post(() -> { if (id == shotId && busy) { theirs = j; theirsTs = ts; finish(); } });
+              }
+
+              @Override public void onFail(int id, String why) { ui.post(() -> failed(id, "Slave: " + why)); }
+
+              @Override public void onStatus(long err, long rtt, boolean ready) { slaveErr = err; slaveRtt = rtt; slaveReady = ready; }
+
+              @Override public void onClosed(String why) {
+                  linkInfo = why;
+                  slaveReady = false;
+                  remote = null;
+              }
+          }
+          EINDE_BESTAND
+      - name: Bestand Session.java
+        run: |
+          mkdir -p src/nl/stereo/s20
+          cat > src/nl/stereo/s20/Session.java <<'EINDE_BESTAND'
+          package nl.stereo.s20;
+
+          import java.io.Closeable;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.nio.ByteBuffer;
+          import java.util.concurrent.locks.ReentrantLock;
+
+          /** Berichten tussen de twee telefoons, over USB of wifi. De slave meet het klokverschil. */
+          final class Session {
+              static final int MASTER = 1, SLAVE = 2, VERSION = 1;
+              private static final int MAGIC = 0x53325332, MAX = 1 << 20, PART = 48 * 1024;
+              private static final int HELLO = 1, PING = 2, PONG = 3, STATE = 4, FOCUS = 5, SHOOT = 6,
+                      PHOTO = 7, DATA = 8, FAIL = 9, STATUS = 10;
+
+              /** Instellingen van de master die de slave overneemt. */
+              static final class State {
+                  long exposure, period, phase;
+                  int iso, boost;
+                  boolean color;
+                  float[] gains = new float[4];
+                  int[] matrix = new int[18];
+              }
+
+              interface Cb {
+                  long now();
+                  void onPeer(int role, int version);
+                  void onState(State s);
+                  void onFocus(float x, float y);
+                  void onShoot(int id, long tMaster);
+                  void onPhoto(int id, long tsMaster, byte[] jpeg);
+                  void onFail(int id, String why);
+                  void onStatus(long err, long rtt, boolean ready);
+                  void onClosed(String why);
+              }
+
+              final Core.ClockSync clock = new Core.ClockSync();
+              private final InputStream in;
+              private final OutputStream out;
+              private final Closeable res;
+              private final Cb cb;
+              private final int role;
+              private final ReentrantLock lock = new ReentrantLock(true);
+              private volatile boolean closed;
+              private volatile long lastRx = System.nanoTime();
+              volatile boolean peerOk;
+
+              Session(InputStream in, OutputStream out, Closeable res, int role, Cb cb) {
+                  this.in = in; this.out = out; this.res = res; this.role = role; this.cb = cb;
+              }
+
+              void start() {
+                  new Thread(this::readLoop, "s20-lees").start();
+                  new Thread(this::beatLoop, "s20-klok").start();
+              }
+
+              boolean isClosed() { return closed; }
+
+              void close(String why) {
+                  synchronized (this) { if (closed) return; closed = true; }
+                  try { res.close(); } catch (Exception ignored) { }
+                  cb.onClosed(why);
+              }
+
+              // ---- verzenden
+
+              private void send(int type, ByteBuffer body) {
+                  if (closed) return;
+                  int n = body.position();
+                  ByteBuffer b = ByteBuffer.allocate(9 + n);
+                  b.putInt(MAGIC).put((byte) type).putInt(n).put(body.array(), 0, n);
+                  lock.lock();
+                  try { out.write(b.array(), 0, 9 + n); out.flush(); }
+                  catch (IOException | RuntimeException e) { close("Verzenden mislukt: " + e.getMessage()); }
+                  finally { lock.unlock(); }
+              }
+
+              void sendState(State s) {
+                  ByteBuffer b = ByteBuffer.allocate(160);
+                  b.putLong(s.exposure).putLong(s.period).putLong(s.phase).putInt(s.iso).putInt(s.boost).put((byte) (s.color ? 1 : 0));
+                  for (float g : s.gains) b.putFloat(g);
+                  for (int m : s.matrix) b.putInt(m);
+                  send(STATE, b);
+              }
+
+              void sendFocus(float x, float y) { send(FOCUS, ByteBuffer.allocate(8).putFloat(x).putFloat(y)); }
+              void sendShoot(int id, long t) { send(SHOOT, ByteBuffer.allocate(12).putInt(id).putLong(t)); }
+
+              void sendStatus(long err, long rtt, boolean ready) {
+                  send(STATUS, ByteBuffer.allocate(17).putLong(err).putLong(rtt).put((byte) (ready ? 1 : 0)));
+              }
+
+              void sendFail(int id, String why) {
+                  byte[] s = why.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                  send(FAIL, ByteBuffer.allocate(4 + s.length).putInt(id).put(s));
+              }
+
+              /** In stukken, zodat de klokmeting tussendoor blijft lopen. */
+              void sendPhoto(int id, long ts, byte[] jpeg) {
+                  send(PHOTO, ByteBuffer.allocate(16).putInt(id).putLong(ts).putInt(jpeg.length));
+                  for (int o = 0; o < jpeg.length && !closed; o += PART) {
+                      int n = Math.min(PART, jpeg.length - o);
+                      send(DATA, ByteBuffer.allocate(n).put(jpeg, o, n));
+                  }
+              }
+
+              private void beatLoop() {
+                  for (int i = 0; !closed; i++) {
+                      if (i % 5 == 0) send(HELLO, ByteBuffer.allocate(2).put((byte) role).put((byte) VERSION));
+                      if (role == SLAVE) send(PING, ByteBuffer.allocate(8).putLong(cb.now()));
+                      if (System.nanoTime() - lastRx > 5_000_000_000L) { close("Geen antwoord van de andere telefoon"); return; }
+                      try { Thread.sleep(100); } catch (InterruptedException e) { return; }
+                  }
+              }
+
+              // ---- ontvangen
+
+              private final byte[] buf = new byte[16384];
+              private int pos, lim;
+
+              private int next() throws IOException {
+                  while (pos >= lim) {
+                      if (closed) throw new IOException("gesloten");
+                      lim = in.read(buf, 0, buf.length);
+                      pos = 0;
+                      if (lim < 0) throw new IOException("verbinding verbroken");
+                  }
+                  return buf[pos++] & 255;
+              }
+
+              private void readLoop() {
+                  byte[] photo = null;
+                  int photoId = 0, have = 0;
+                  long photoTs = 0;
+                  try {
+                      while (!closed) {
+                          int m = 0;
+                          do { m = (m << 8) | next(); } while (m != MAGIC);
+                          int type = next();
+                          int len = next() << 24 | next() << 16 | next() << 8 | next();
+                          if (len < 0 || len > MAX) continue;
+                          byte[] d = new byte[len];
+                          for (int o = 0; o < len; ) {
+                              if (pos >= lim) { d[o++] = (byte) next(); continue; }
+                              int n = Math.min(len - o, lim - pos);
+                              System.arraycopy(buf, pos, d, o, n);
+                              pos += n; o += n;
+                          }
+                          long t = cb.now();
+                          lastRx = System.nanoTime();
+                          ByteBuffer b = ByteBuffer.wrap(d);
+                          switch (type) {
+                              case HELLO: {
+                                  int r = b.get(), v = b.get();
+                                  if (!peerOk) { peerOk = r != role && v == VERSION; cb.onPeer(r, v); }
+                                  break;
+                              }
+                              case PING:
+                                  send(PONG, ByteBuffer.allocate(24).putLong(b.getLong()).putLong(t).putLong(cb.now()));
+                                  break;
+                              case PONG: clock.add(b.getLong(), b.getLong(), b.getLong(), t); break;
+                              case STATE: {
+                                  State s = new State();
+                                  s.exposure = b.getLong(); s.period = b.getLong(); s.phase = b.getLong();
+                                  s.iso = b.getInt(); s.boost = b.getInt(); s.color = b.get() != 0;
+                                  for (int i = 0; i < 4; i++) s.gains[i] = b.getFloat();
+                                  for (int i = 0; i < 18; i++) s.matrix[i] = b.getInt();
+                                  cb.onState(s);
+                                  break;
+                              }
+                              case FOCUS: cb.onFocus(b.getFloat(), b.getFloat()); break;
+                              case SHOOT: cb.onShoot(b.getInt(), b.getLong()); break;
+                              case PHOTO: {
+                                  photoId = b.getInt(); photoTs = b.getLong();
+                                  int n = b.getInt();
+                                  photo = n > 0 && n < 64 << 20 ? new byte[n] : null;
+                                  have = 0;
+                                  break;
+                              }
+                              case DATA:
+                                  if (photo == null || have + len > photo.length) { photo = null; break; }
+                                  System.arraycopy(d, 0, photo, have, len);
+                                  have += len;
+                                  if (have == photo.length) { cb.onPhoto(photoId, photoTs, photo); photo = null; }
+                                  break;
+                              case FAIL: {
+                                  int id = b.getInt();
+                                  cb.onFail(id, new String(d, 4, len - 4, java.nio.charset.StandardCharsets.UTF_8));
+                                  break;
+                              }
+                              case STATUS: cb.onStatus(b.getLong(), b.getLong(), b.get() != 0); break;
+                              default:
+                          }
+                      }
+                  } catch (IOException | RuntimeException e) {
+                      close("Verbinding weg: " + e.getMessage());
+                  }
+              }
+          }
+          EINDE_BESTAND
+      - name: Kleine bestanden
+        run: |
+          mkdir -p .
+          cat > AndroidManifest.xml <<'EINDE_BESTAND'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="nl.stereo.s20">
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+              <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+              <uses-feature android:name="android.hardware.camera" />
+              <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+              <uses-feature android:name="android.hardware.usb.accessory" android:required="false" />
+              <application android:label="@string/app" android:icon="@drawable/ic" android:largeHeap="true"
+                  android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask"
+                      android:screenOrientation="portrait"
+                      android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.hardware.usb.action.USB_ACCESSORY_ATTACHED" />
+                      </intent-filter>
+                      <meta-data android:name="android.hardware.usb.action.USB_ACCESSORY_ATTACHED" android:resource="@xml/accessory" />
+                      <intent-filter>
+                          <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+                      </intent-filter>
+                      <meta-data android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" android:resource="@xml/device" />
+                  </activity>
+              </application>
+          </manifest>
+          EINDE_BESTAND
+          mkdir -p .
+          cat > bouw.sh <<'EINDE_BESTAND'
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BT="$SDK/build-tools/$(ls "$SDK/build-tools" | grep -E '^[0-9.]+$' | sort -V | tail -1)"
+          JAR="$SDK/platforms/$(ls "$SDK/platforms" | grep -E '^android-[0-9]+$' | sort -V | tail -1)/android.jar"
+          echo "Bouwtools: $BT"; echo "Platform: $JAR"
+          rm -rf uit && mkdir -p uit/gen uit/klassen uit/dex
+          "$BT/aapt2" compile --dir res -o uit/res.zip
+          "$BT/aapt2" link -I "$JAR" --manifest AndroidManifest.xml --java uit/gen \
+            --min-sdk-version 29 --target-sdk-version 33 \
+            --version-code "${GITHUB_RUN_NUMBER:-1}" --version-name "1.${GITHUB_RUN_NUMBER:-0}" \
+            -o uit/basis.apk uit/res.zip
+          javac -nowarn -encoding UTF-8 -source 8 -target 8 -classpath "$JAR" -d uit/klassen \
+            $(find src uit/gen -name '*.java')
+          "$BT/d8" --release --min-api 29 --lib "$JAR" --output uit/dex $(find uit/klassen -name '*.class')
+          (cd uit/dex && zip -q ../basis.apk classes.dex)
+          "$BT/zipalign" -f 4 uit/basis.apk uit/StereoS20.apk
+          "$BT/apksigner" sign --ks sleutel.p12 --ks-pass pass:stereos20 --ks-key-alias s20 uit/StereoS20.apk
+          "$BT/apksigner" verify --verbose uit/StereoS20.apk
+          ls -l uit/StereoS20.apk
+          EINDE_BESTAND
+          mkdir -p res/drawable
+          cat > res/drawable/ic.xml <<'EINDE_BESTAND'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@drawable/ic_bg" />
+              <foreground android:drawable="@drawable/ic_fg" />
+          </adaptive-icon>
+          EINDE_BESTAND
+          mkdir -p res/drawable
+          cat > res/drawable/ic_bg.xml <<'EINDE_BESTAND'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"><solid android:color="#1F3A52" /></shape>
+          EINDE_BESTAND
+          mkdir -p res/drawable
+          cat > res/drawable/ic_fg.xml <<'EINDE_BESTAND'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#FFFFFF" android:pathData="M30,32h22v44h-22zM56,32h22v44h-22z" />
+              <path android:fillColor="#E8590C" android:pathData="M41,41a5,5 0 1,0 0.01,0zM67,41a5,5 0 1,0 0.01,0z" />
+          </vector>
+          EINDE_BESTAND
+          mkdir -p res/values
+          cat > res/values/strings.xml <<'EINDE_BESTAND'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources><string name="app">Stereo S20</string></resources>
+          EINDE_BESTAND
+          mkdir -p res/xml
+          cat > res/xml/accessory.xml <<'EINDE_BESTAND'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <usb-accessory manufacturer="StereoS20" model="StereoS20" version="1" />
+          </resources>
+          EINDE_BESTAND
+          mkdir -p res/xml
+          cat > res/xml/device.xml <<'EINDE_BESTAND'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <usb-device vendor-id="6353" product-id="11520" />
+              <usb-device vendor-id="6353" product-id="11521" />
+          </resources>
+          EINDE_BESTAND
+          base64 -d > sleutel.p12 <<'EINDE_BESTAND'
+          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
+          bcZze6YYrEACAicQ
+          EINDE_BESTAND
+      - name: APK bouwen
+        run: |
+          bash bouw.sh
+      - name: APK klaarzetten bij Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v1.$GITHUB_RUN_NUMBER" uit/StereoS20.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Stereo S20 1.$GITHUB_RUN_NUMBER" --notes "Installeer StereoS20.apk op beide telefoons."
