@@ -45,6 +45,7 @@ jobs:
           import java.nio.ByteBuffer;
           import java.util.ArrayDeque;
           import java.util.Arrays;
+          import java.util.Collections;
 
           /**
            * Camera die doorlopend beelden op volle grootte maakt en de laatste paar bewaart. Een foto is het
@@ -73,13 +74,16 @@ jobs:
               private ImageReader reader;
               private Surface preview;
               private CameraCharacteristics ch;
-              private Range<Integer> fps;
+              private Range<Integer> fps, fpsLoose;
+              private volatile long trim;
+              volatile int images;
               private long frameDuration = NOMINAL;
               private int rotation;
               private boolean closed;
               private boolean realtime;
               private final ArrayDeque<Image> ring = new ArrayDeque<>();
               private long wantTs;
+              private int wantDevice;
               private Grab want;
 
               private boolean manual;
@@ -135,6 +139,10 @@ jobs:
                   for (Range<Integer> r : rs)
                       if (r.getLower().equals(r.getUpper()) && r.getUpper() <= 30 && (fps == null || r.getUpper() > fps.getUpper())) fps = r;
 
+                  // ruimte om beelden langer te laten duren: nodig om de slave bij te sturen
+                  for (Range<Integer> r : rs)
+                      if (r.getUpper() == 30 && (fpsLoose == null || r.getLower() < fpsLoose.getLower())) fpsLoose = r;
+
                   reader = ImageReader.newInstance(photo.getWidth(), photo.getHeight(), ImageFormat.YUV_420_888, KEEP + 3);
                   reader.setOnImageAvailableListener(r -> onImage(r), h);
                   st.setDefaultBufferSize(view.getWidth(), view.getHeight());
@@ -153,20 +161,33 @@ jobs:
                       @Override public void onOpened(CameraDevice d) {
                           if (closed) { d.close(); return; }
                           dev = d;
-                          try {
-                              d.createCaptureSession(Arrays.asList(preview, reader.getSurface()), new CameraCaptureSession.StateCallback() {
-                                  @Override public void onConfigured(CameraCaptureSession s) {
-                                      if (closed) return;
-                                      ses = s;
-                                      repeat();
-                                  }
-                                  @Override public void onConfigureFailed(CameraCaptureSession s) { cb.onInfo("Camera instellen mislukt"); }
-                              }, h);
-                          } catch (Exception e) { cb.onInfo("Camerafout: " + e.getMessage()); }
+                          createSession();
                       }
                       @Override public void onDisconnected(CameraDevice d) { running = false; d.close(); dev = null; ses = null; cb.onInfo("Camera is door een andere app overgenomen"); }
                       @Override public void onError(CameraDevice d, int e) { running = false; d.close(); dev = null; ses = null; cb.onInfo("Camerafout " + e); }
                   }, h);
+              }
+
+              private void createSession() {
+                  try {
+                      dev.createCaptureSession(Arrays.asList(preview, reader.getSurface()), new CameraCaptureSession.StateCallback() {
+                          @Override public void onConfigured(CameraCaptureSession s) {
+                              if (closed) return;
+                              ses = s;
+                              repeat();
+                          }
+                          @Override public void onConfigureFailed(CameraCaptureSession s) { cb.onInfo("Camera instellen mislukt"); }
+                      }, h);
+                  } catch (Exception e) { cb.onInfo("Camerafout: " + e.getMessage()); }
+              }
+
+              /** Slave: de camerastroom opnieuw starten, waardoor de beeldmomenten verspringen. */
+              void restart() {
+                  h.post(() -> {
+                      if (closed || dev == null || ses == null || want != null) return;
+                      ses = null;
+                      createSession();
+                  });
               }
 
               void close() {
@@ -211,6 +232,11 @@ jobs:
                   } else {
                       b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO);
                       MeteringRectangle[] m = {region()};
+          EINDE_BESTAND
+      - name: Bestand Cam.java (deel 2)
+        run: |
+          mkdir -p src/nl/stereo/s20
+          cat >> src/nl/stereo/s20/Cam.java <<'EINDE_BESTAND'
                       Integer af = ch.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF), ae = ch.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE);
                       if (af != null && af > 0) b.set(CaptureRequest.CONTROL_AF_REGIONS, m);
                       if (ae != null && ae > 0) b.set(CaptureRequest.CONTROL_AE_REGIONS, m);
@@ -220,17 +246,16 @@ jobs:
                   if (!master && manual && s != null && s.exposure > 0) {
                       Range<Integer> iso = ch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
                       Range<Long> exp = ch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
+                      long period = Math.max(NOMINAL * 9 / 10, frameDuration + trim);
+                      long e = Core.fitExposure(s.exposure, frameDuration);
+                      int gain = (int) Math.min(1_000_000, s.iso * s.exposure / e);
                       b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF);
-                      b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp == null ? Long.valueOf(s.exposure) : exp.clamp(s.exposure));
-          EINDE_BESTAND
-      - name: Bestand Cam.java (deel 2)
-        run: |
-          mkdir -p src/nl/stereo/s20
-          cat >> src/nl/stereo/s20/Cam.java <<'EINDE_BESTAND'
-                      b.set(CaptureRequest.SENSOR_SENSITIVITY, iso == null ? Integer.valueOf(s.iso) : iso.clamp(s.iso));
+                      if (fpsLoose != null) b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsLoose);
+                      b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp == null ? Long.valueOf(e) : exp.clamp(e));
+                      b.set(CaptureRequest.SENSOR_SENSITIVITY, iso == null ? Integer.valueOf(gain) : iso.clamp(gain));
                       Range<Integer> boost = ch.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE);
                       if (boost != null) b.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, boost.clamp(s.boost));
-                      b.set(CaptureRequest.SENSOR_FRAME_DURATION, Math.max(frameDuration, s.exposure) + extra);
+                      b.set(CaptureRequest.SENSOR_FRAME_DURATION, period + extra);
                       if (s.color) {
                           b.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_OFF);
                           b.set(CaptureRequest.COLOR_CORRECTION_MODE, CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX);
@@ -277,11 +302,12 @@ jobs:
                   h.post(() -> {
                       Session.State o = state;
                       state = s;
-                      frameDuration = Math.max(NOMINAL * 9 / 10, Math.min(NOMINAL * 2, s.period));
+                      long period = frameDuration, p = Math.max(NOMINAL * 9 / 10, Math.min(NOMINAL * 3, s.period));
+                      if (Math.abs(p - period) > 20_000) frameDuration = p;
                       boolean change = o == null || o.color != s.color || Math.abs(o.exposure - s.exposure) > o.exposure / 50
                               || Math.abs(o.iso - s.iso) > o.iso / 50 || o.boost != s.boost
                               || (s.color && !close(o.gains, s.gains));
-                      if (change) repeat(); else state = o;
+                      if (change || period != frameDuration) repeat(); else state = o;
                   });
               }
 
@@ -290,13 +316,24 @@ jobs:
                   return true;
               }
 
-              /** Slave: een enkel beeld langer laten duren, zodat alle volgende beelden later vallen. */
-              void delayOnce(long extra) {
+              /** Slave: een of meer beelden samen extra langer laten duren, zodat alle volgende later vallen. */
+              void delay(long extra, int frames) {
                   h.post(() -> {
                       if (ses == null || !manual || state == null) return;
-                      try { ses.capture(build(extra).build(), results, h); }
+                      try {
+                          CaptureRequest q = build(extra / frames).build();
+                          if (frames == 1) ses.capture(q, results, h);
+                          else ses.captureBurst(Collections.nCopies(frames, q), results, h);
+                      }
                       catch (CameraAccessException | IllegalStateException | IllegalArgumentException e) { cb.onInfo("Gelijkzetten mislukt: " + e.getMessage()); }
                   });
+              }
+
+              /** Slave: beeldduur bijstellen zodat hij even snel loopt als de master. */
+              void setTrim(long t) {
+                  if (Math.abs(t - trim) < 2_000) return;
+                  trim = t;
+                  h.post(this::repeat);
               }
 
               /** x < 0: terug naar doorlopend scherpstellen. */
@@ -323,17 +360,18 @@ jobs:
                   Image i;
                   try { i = r.acquireNextImage(); } catch (IllegalStateException e) { return; }
                   if (i == null) return;
+                  images++;
                   ring.addLast(i);
                   while (ring.size() > KEEP) ring.removeFirst().close();
                   serve();
               }
 
-              /** Levert het beeld dat het dichtst bij ts (lokale cameratijd) ligt. */
-              void grab(long ts, Grab g) {
+              /** Levert het beeld dat het dichtst bij ts (lokale cameratijd) ligt, rechtop voor een telefoon die device graden gedraaid is. */
+              void grab(long ts, int device, Grab g) {
                   h.post(() -> {
                       if (closed) { g.onFail("camera gesloten"); return; }
                       if (want != null) { g.onFail("vorige foto loopt nog"); return; }
-                      want = g; wantTs = ts;
+                      want = g; wantTs = ts; wantDevice = device;
                       serve();
                       h.postDelayed(() -> { if (want == g) { want = null; g.onFail("geen beeld op dat moment"); } }, 2000);
                   });
@@ -347,6 +385,7 @@ jobs:
                   ring.remove(best);
                   final Image im = best;
                   final Grab g = want;
+                  final int rot = (rotation + wantDevice) % 360;
                   want = null;
                   copy.post(() -> {
                       try {
@@ -356,8 +395,8 @@ jobs:
                           byte[] y = bytes(p[0]), u = bytes(p[1]), v = bytes(p[2]);
                           int yr = p[0].getRowStride(), cr = p[1].getRowStride(), cp = p[1].getPixelStride();
                           im.close();
-                          byte[] o = Core.nv21(y, yr, u, v, cr, cp, w, hh, rotation);
-                          boolean side = rotation % 180 != 0;
+                          byte[] o = Core.nv21(y, yr, u, v, cr, cp, w, hh, rot);
+                          boolean side = rot % 180 != 0;
                           g.onImage(o, side ? hh : w, side ? w : hh, ts);
                       } catch (RuntimeException | OutOfMemoryError e) {
                           try { im.close(); } catch (RuntimeException ignored) { }
@@ -397,6 +436,49 @@ jobs:
                   return t + Math.floorMod(phase - t, period);
               }
 
+              /** Stand van de telefoon uit de versnellingsmeter, in graden. */
+              static final class Tilt {
+                  static final float OK = 0.5f;
+                  /** Hoe de telefoon wordt vastgehouden: 0 staand, 90 bovenkant naar links, -90 naar rechts, 180 ondersteboven. */
+                  int snap;
+                  /** Scheefstand ten opzichte van die houding; plus = linksom gedraaid. */
+                  float roll;
+                  /** Plus = de camera wijst omlaag. */
+                  float pitch;
+                  /** Bijna plat: dan zegt de scheefstand niets. */
+                  boolean lying;
+
+                  /** Volgende stand; de vorige houding blijft gelden tot er duidelijk gedraaid is. */
+                  static Tilt of(float ax, float ay, float az, Tilt last) {
+                      Tilt t = new Tilt();
+                      double g = Math.sqrt(ax * ax + ay * ay + az * az), in = Math.hypot(ax, ay);
+                      t.snap = last == null ? 0 : last.snap;
+                      if (g < 1) { t.lying = true; return t; }
+                      t.pitch = (float) Math.toDegrees(Math.asin(az / g));
+                      t.lying = in < g * 0.5;
+                      if (t.lying) return t;
+                      double a = Math.toDegrees(Math.atan2(ax, ay));
+                      if (last == null || Math.abs(turn(a - t.snap)) > 55) {
+                          t.snap = (int) (Math.round(a / 90) * 90);
+                          if (t.snap == -180) t.snap = 180;
+                      }
+                      t.roll = (float) turn(a - t.snap);
+                      return t;
+                  }
+
+                  static double turn(double a) { return a - 360 * Math.rint(a / 360); }
+
+                  /** Draaiing van de telefoon met de klok mee, zoals Android die telt. */
+                  int device() { return Math.floorMod(-snap, 360); }
+
+                  String words() {
+                      if (lying) return pitch > 0 ? "camera wijst omlaag" : "camera wijst omhoog";
+                      String s = String.format(java.util.Locale.GERMANY, "%.1f° scheef", Math.abs(roll));
+                      if (Math.abs(pitch) > OK) s += String.format(java.util.Locale.GERMANY, " · %.1f° %s", Math.abs(pitch), pitch > 0 ? "omlaag" : "omhoog");
+                      return s;
+                  }
+              }
+
               /** Klokverschil bepalen zoals NTP: het monster met de kortste reistijd wint. */
               static final class ClockSync {
                   private static final int N = 64;
@@ -422,16 +504,45 @@ jobs:
                   synchronized long rtt() { return n == 0 ? 0 : rtt[best()]; }
               }
 
-              /** Schuift de beeldmomenten van de slave naar die van de master door af en toe een beeld te verlengen. */
+              /**
+               * Schuift de beeldmomenten van de slave naar die van de master. Begint met een enkel verlengd
+               * beeld. Werkt dat op dit toestel niet, dan tien licht verlengde beelden, en anders de
+               * camerastroom herstarten tot de beelden toevallig gelijk vallen.
+               */
               static final class PhaseControl {
-                  static final long DEADBAND = 700_000;
+                  static final int SINGLE = 0, BURST = 1, RESTART = 2;
+                  static final long DEADBAND = 700_000, GOOD = 2_000_000, LOOSE = 5_000_000;
                   private final long[] e = new long[5];
-                  private int n, pause;
-                  volatile long lastErr = Long.MAX_VALUE;
+                  private int n, pause, failures, restarts;
+                  private int rounds;
+                  private boolean moved, settled, rateOk;
+                  private long firstTs, lastTs, count;
+                  volatile int method = SINGLE;
+                  volatile long lastErr = Long.MAX_VALUE, asked, before;
+                  /** Gemeten beeldperiode van de slave, los van de correcties. */
+                  volatile long ownPeriod;
+                  /** Correctie op de gevraagde beeldduur, zodat de slave even snel loopt als de master. */
+                  volatile long trim;
 
-                  /** @return extra duur (ns) voor een enkel beeld, of 0 als er niets hoeft te gebeuren. */
+                  /** @return extra duur (ns) om nu toe te passen volgens method, of 0 als er niets hoeft. */
                   long onFrame(long tsMaster, long phase, long period) {
-                      if (pause > 0) { pause--; return 0; }
+                      if (pause > 0) { pause--; n = 0; count = 0; firstTs = lastTs = tsMaster; return 0; }
+                      if (lastTs == 0) firstTs = tsMaster;
+                      else count += Math.max(1, Math.round((tsMaster - lastTs) / (double) period));
+                      lastTs = tsMaster;
+                      if (count >= 20) {
+                          ownPeriod = (lastTs - firstTs) / count;
+                          long d = period - ownPeriod;
+                          firstTs = lastTs; count = 0;
+                          if (Math.abs(d) > 3_000 && Math.abs(d) < period / 4)
+                              trim = Math.max(-1_500_000, Math.min(1_500_000, trim + (rateOk ? d / 2 : d)));
+                          // eerst even snel lopen, dan pas de beeldmomenten verschuiven
+                          if (!rateOk) {
+                              rateOk = Math.abs(d) < 40_000 || ++rounds >= 4;
+                              if (!rateOk) { pause = 10; return 0; }
+                          }
+                      }
+
                       long w = wrap(tsMaster - phase, period);
                       // rond een halve periode wisselt het teken: houd de reeks aan een kant
                       if (n > 0 && Math.abs(w - e[0]) > period / 2) w += w < e[0] ? period : -period;
@@ -440,26 +551,53 @@ jobs:
                       n = 0;
                       long[] s = e.clone();
                       Arrays.sort(s);
-                      long err = wrap(s[2], period);
+                      long err = wrap(s[2], period), abs = Math.abs(err);
                       lastErr = err;
-                      if (Math.abs(err) <= DEADBAND) return 0;
-                      pause = 14;
-                      return Math.floorMod(-err, period);
+
+                      if (moved) {
+                          moved = false;
+                          if (abs <= GOOD) failures = 0;
+                          else if (method != RESTART && ++failures >= 3) { method++; failures = 0; }
+                      }
+                      if (method == RESTART) {
+                          if (abs <= GOOD || (restarts >= 15 && abs <= LOOSE)) { settled = true; restarts = 0; }
+                          if (settled && abs <= LOOSE) return 0;
+                          settled = false;
+                          restarts++;
+                          pause = 20;
+                          return 1;
+                      }
+                      if (abs <= DEADBAND || !rateOk) return 0;
+                      moved = true;
+                      before = err;
+                      asked = Math.floorMod(-err, period);
+                      pause = method == BURST ? 24 : 14;
+                      return asked;
                   }
               }
 
-              /** Gemeten beeldperiode; overgeslagen beelden tellen niet mee. */
+              /** Gemeten beeldperiode: mediaan van de laatste vijftien verschillen, bij elke beeldsnelheid. */
               static final class Period {
-                  private long last, avg;
+                  private final long[] d = new long[15];
+                  private long last;
+                  private double avg;
+                  private int n;
 
                   long add(long ts, long nominal) {
-                      long d = ts - last;
+                      if (last != 0) d[n++ % d.length] = ts - last;
                       last = ts;
-                      if (avg == 0) avg = nominal;
-                      if (d > nominal * 9 / 10 && d < nominal * 11 / 10) avg += (d - avg) / 16;
-                      return avg;
+                      if (n < d.length) return nominal;
+                      long[] s = d.clone();
+                      Arrays.sort(s);
+                      long m = s[d.length / 2], v = d[(n - 1) % d.length];
+                      if (avg == 0 || Math.abs(avg - m) > m * 0.02) avg = m;
+                      else if (Math.abs(v - avg) < avg * 0.02) avg += (v - avg) / 16;
+                      return Math.round(avg);
                   }
               }
+
+              /** Belichting die ruim binnen een beeld past; de gevoeligheid vangt het lichtverlies op. */
+              static long fitExposure(long exposure, long period) { return Math.min(exposure, period * 9 / 10); }
 
               /** YUV_420_888-vlakken naar NV21, meteen rechtop gedraaid (rot = 0, 90, 180 of 270 met de klok mee). */
               static byte[] nv21(byte[] y, int yRow, byte[] u, byte[] v, int cRow, int cPix, int w, int h, int rot) {
@@ -483,6 +621,74 @@ jobs:
                       dq *= step;
                       for (int i = 0; i < w; i++) { o[q] = s[p]; p += pix; q += dq; }
                   }
+              }
+          }
+          EINDE_BESTAND
+      - name: Bestand Level.java
+        run: |
+          mkdir -p src/nl/stereo/s20
+          cat > src/nl/stereo/s20/Level.java <<'EINDE_BESTAND'
+          package nl.stereo.s20;
+
+          import android.content.Context;
+          import android.graphics.Canvas;
+          import android.graphics.Paint;
+          import android.view.View;
+
+          /** Waterpas over het camerabeeld: draait mee, zodat hij staand en liggend leesbaar is. */
+          final class Level extends View {
+              static final int GREEN = 0xFF6BE675, ORANGE = 0xFFFFB454, WHITE = 0xCCFFFFFF;
+              private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG), text = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final float d;
+              private Core.Tilt tilt;
+              private String pair = "";
+              private boolean pairOk;
+
+              Level(Context c) {
+                  super(c);
+                  d = c.getResources().getDisplayMetrics().density;
+                  line.setStrokeWidth(3 * d);
+                  text.setTextSize(16 * d);
+                  text.setTextAlign(Paint.Align.CENTER);
+                  text.setShadowLayer(4 * d, 0, 0, 0xFF000000);
+              }
+
+              void show(Core.Tilt t, String pair, boolean pairOk) {
+                  tilt = t; this.pair = pair; this.pairOk = pairOk;
+                  invalidate();
+              }
+
+              @Override protected void onDraw(Canvas c) {
+                  Core.Tilt t = tilt;
+                  if (t == null) return;
+                  c.save();
+                  c.translate(getWidth() / 2f, getHeight() / 2f);
+                  c.rotate(t.snap);
+                  boolean straight = Math.abs(t.roll) <= Core.Tilt.OK, flat = Math.abs(t.pitch) <= Core.Tilt.OK;
+                  if (!t.lying) {
+                      // vaste streepjes aan de zijkant, daartussen de horizon
+                      line.setColor(WHITE);
+                      c.drawLine(-120 * d, 0, -88 * d, 0, line);
+                      c.drawLine(88 * d, 0, 120 * d, 0, line);
+                      line.setColor(straight ? GREEN : ORANGE);
+                      c.save();
+                      c.rotate(t.roll);
+                      c.drawLine(-80 * d, 0, -14 * d, 0, line);
+                      c.drawLine(14 * d, 0, 80 * d, 0, line);
+                      c.restore();
+                      // stip: voorover of achterover
+                      line.setColor(flat ? GREEN : ORANGE);
+                      float y = Math.max(-60, Math.min(60, -t.pitch * 6)) * d;
+                      c.drawCircle(0, y, 5 * d, line);
+                  }
+                  float y = 96 * d;
+                  text.setColor(!t.lying && straight && flat ? GREEN : ORANGE);
+                  c.drawText(t.words(), 0, y, text);
+                  if (!pair.isEmpty()) {
+                      text.setColor(pairOk ? GREEN : ORANGE);
+                      c.drawText(pair, 0, y + 24 * d, text);
+                  }
+                  c.restore();
               }
           }
           EINDE_BESTAND
@@ -785,6 +991,7 @@ jobs:
 
           import android.Manifest;
           import android.app.Activity;
+          import android.app.AlertDialog;
           import android.content.ContentValues;
           import android.content.SharedPreferences;
           import android.content.pm.PackageManager;
@@ -801,6 +1008,10 @@ jobs:
           import android.hardware.camera2.TotalCaptureResult;
           import android.hardware.camera2.params.ColorSpaceTransform;
           import android.hardware.camera2.params.RggbChannelVector;
+          import android.hardware.Sensor;
+          import android.hardware.SensorEvent;
+          import android.hardware.SensorEventListener;
+          import android.hardware.SensorManager;
           import android.net.Uri;
           import android.os.Bundle;
           import android.os.Environment;
@@ -836,7 +1047,7 @@ jobs:
           import java.util.concurrent.ExecutorService;
           import java.util.concurrent.Executors;
 
-          public final class MainActivity extends Activity implements Links.Cb, Session.Cb, Cam.Cb {
+          public final class MainActivity extends Activity implements Links.Cb, Session.Cb, Cam.Cb, SensorEventListener {
               private static final int MP = ViewGroup.LayoutParams.MATCH_PARENT, WC = ViewGroup.LayoutParams.WRAP_CONTENT;
 
               private final Handler ui = new Handler(Looper.getMainLooper());
@@ -852,6 +1063,15 @@ jobs:
               private Button shutter;
               private ImageView review;
               private FrameLayout root;
+              private Level level;
+              private SensorManager sensors;
+              private final float[] g = new float[3];
+              private Core.Tilt tilt;
+              private volatile Core.Tilt slaveTilt;
+              private float zeroRoll, zeroPitch;
+              private long lastTiltSent;
+              private boolean showDiag;
+              private int shotSnap;
 
               private volatile String linkInfo = "", camInfo = "";
               private volatile long phase, period = Cam.NOMINAL;
@@ -860,7 +1080,9 @@ jobs:
               private volatile Core.PhaseControl control = new Core.PhaseControl();
               private volatile long slaveErr = Long.MAX_VALUE, slaveRtt;
               private volatile boolean slaveReady;
-              private int frames;
+              private int frames, lastImages;
+              private long lastDiag;
+              private volatile String diag = "";
 
               // lopende opname (alleen op de UI-thread)
               private int shotId;
@@ -874,12 +1096,15 @@ jobs:
                   super.onCreate(b);
                   getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                   prefs = getSharedPreferences("s20", MODE_PRIVATE);
+                  sensors = (SensorManager) getSystemService(SENSOR_SERVICE);
+                  zeroRoll = prefs.getFloat("zeroRoll", 0);
+                  zeroPitch = prefs.getFloat("zeroPitch", 0);
                   showStart();
               }
 
               @Override protected void onStart() {
                   super.onStart();
-                  if (inCamera) { startLink(); if (view.isAvailable()) startCamera(); }
+                  if (inCamera) { startLevel(); startLink(); if (view.isAvailable()) startCamera(); }
               }
 
               @Override protected void onStop() {
@@ -894,6 +1119,8 @@ jobs:
               }
 
               private void stopAll() {
+                  sensors.unregisterListener(this);
+                  slaveTilt = null;
                   if (links != null) links.stop();
                   links = null;
                   Session s = session;
@@ -938,7 +1165,7 @@ jobs:
                   LinearLayout p = new LinearLayout(this);
                   p.setOrientation(LinearLayout.VERTICAL);
                   p.setPadding(dp(24), dp(48), dp(24), dp(24));
-                  p.addView(text("Stereo S20", 30, Color.WHITE));
+                  p.addView(text("Stereo S20 v" + Session.VERSION, 30, Color.WHITE));
                   p.addView(text("Zet de ene telefoon op master en de andere op slave.", 16, 0xFFCCCCCC));
                   RadioGroup role = choice(p, "Deze telefoon is", "Master (hier druk je af)", "Slave (volgt de master)", prefs.getBoolean("slave", false));
                   RadioGroup side = choice(p, "De master staat, van achter de telefoons gezien", "Rechts", "Links", prefs.getBoolean("left", false));
@@ -985,7 +1212,7 @@ jobs:
                   view = new TextureView(this);
                   int w = getResources().getDisplayMetrics().widthPixels;
                   FrameLayout.LayoutParams vl = new FrameLayout.LayoutParams(w, w * 4 / 3, Gravity.TOP);
-                  vl.topMargin = dp(96);
+                  vl.topMargin = dp(132);
                   root.addView(view, vl);
 
                   status = text("", 14, Color.WHITE);
@@ -996,7 +1223,18 @@ jobs:
                   focusMark.setVisibility(View.GONE);
                   root.addView(focusMark, new FrameLayout.LayoutParams(WC, WC));
 
+                  level = new Level(this);
+                  FrameLayout.LayoutParams ll = new FrameLayout.LayoutParams(w, w * 4 / 3, Gravity.TOP);
+                  ll.topMargin = dp(132);
+                  root.addView(level, ll);
+                  status.setOnClickListener(v -> showDiag = !showDiag);
+
                   if (master) {
+          EINDE_BESTAND
+      - name: Bestand MainActivity.java (deel 2)
+        run: |
+          mkdir -p src/nl/stereo/s20
+          cat >> src/nl/stereo/s20/MainActivity.java <<'EINDE_BESTAND'
                       view.setOnTouchListener((v, e) -> {
                           if (e.getAction() == MotionEvent.ACTION_DOWN) focusAt(e.getX() / v.getWidth(), e.getY() / v.getHeight());
                           return true;
@@ -1018,12 +1256,14 @@ jobs:
                       FrameLayout.LayoutParams al = new FrameLayout.LayoutParams(WC, dp(52), Gravity.BOTTOM | Gravity.START);
                       al.leftMargin = dp(16); al.bottomMargin = dp(56);
                       root.addView(af, al);
+                      Button zero = new Button(this);
+                      zero.setText("Waterpas\nnulstellen");
+                      zero.setTextSize(12);
+                      zero.setOnClickListener(v -> askZero());
+                      FrameLayout.LayoutParams zl = new FrameLayout.LayoutParams(WC, dp(52), Gravity.BOTTOM | Gravity.END);
+                      zl.rightMargin = dp(16); zl.bottomMargin = dp(56);
+                      root.addView(zero, zl);
                   } else {
-          EINDE_BESTAND
-      - name: Bestand MainActivity.java (deel 2)
-        run: |
-          mkdir -p src/nl/stereo/s20
-          cat >> src/nl/stereo/s20/MainActivity.java <<'EINDE_BESTAND'
                       TextView t = text("SLAVE\nBedien alles op de master", 20, Color.WHITE);
                       t.setGravity(Gravity.CENTER);
                       FrameLayout.LayoutParams tl = new FrameLayout.LayoutParams(MP, WC, Gravity.BOTTOM);
@@ -1037,8 +1277,68 @@ jobs:
                       @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture s) { return true; }
                       @Override public void onSurfaceTextureUpdated(SurfaceTexture s) { }
                   });
+                  startLevel();
                   startLink();
                   tick();
+              }
+
+              // ------------------------------------------------------------------ waterpas
+
+              private void startLevel() {
+                  Sensor s = sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+                  if (s != null) sensors.registerListener(this, s, SensorManager.SENSOR_DELAY_UI);
+              }
+
+              @Override public void onAccuracyChanged(Sensor s, int a) { }
+
+              @Override public void onSensorChanged(SensorEvent e) {
+                  for (int i = 0; i < 3; i++) g[i] = g[0] == 0 && g[1] == 0 && g[2] == 0 ? e.values[i] : g[i] + (e.values[i] - g[i]) * 0.15f;
+                  tilt = Core.Tilt.of(g[0], g[1], g[2], tilt);
+                  Core.Tilt t = tilt, o = slaveTilt;
+                  Session s = session;
+                  String pair = "";
+                  boolean ok = false;
+                  if (master && s != null && s.peerOk && o != null) {
+                      if (o.snap != t.snap) pair = "telefoons niet in dezelfde stand";
+                      else if (!o.lying && !t.lying) {
+                          float r = Math.abs(o.roll - t.roll - zeroRoll), p = Math.abs(o.pitch - t.pitch - zeroPitch);
+                          ok = r <= 0.3f && p <= 0.3f;
+                          pair = String.format(Locale.GERMANY, "onderling %.1f° gedraaid, %.1f° gekanteld", r, p);
+                      }
+                  }
+                  if (level != null) level.show(t, pair, ok);
+                  long now = android.os.SystemClock.elapsedRealtime();
+                  if (!master && s != null && s.peerOk && now - lastTiltSent > 150) {
+                      lastTiltSent = now;
+                      post(() -> s.sendTilt(t));
+                  }
+              }
+
+              /** Elke versnellingsmeter wijkt iets af; dit legt het verschil tussen deze twee telefoons vast. */
+              private void askZero() {
+                  new AlertDialog.Builder(this)
+                          .setTitle("Waterpas nulstellen")
+                          .setMessage("Zet beide telefoons zonder houder rechtop naast elkaar op een vlakke tafel, met de rug tegen hetzelfde rechte vlak. Tik dan op Nulstellen.")
+                          .setPositiveButton("Nulstellen", (d, i) -> {
+                              Core.Tilt o = slaveTilt, t = tilt;
+                              if (o == null || t == null || o.snap != t.snap || o.lying || t.lying) { toast("Beide telefoons moeten verbonden zijn en in dezelfde stand staan"); return; }
+                              zeroRoll = o.roll - t.roll;
+                              zeroPitch = o.pitch - t.pitch;
+                              prefs.edit().putFloat("zeroRoll", zeroRoll).putFloat("zeroPitch", zeroPitch).apply();
+                              toast("Nulstand bewaard");
+                          })
+                          .setNeutralButton("Wissen", (d, i) -> {
+                              zeroRoll = zeroPitch = 0;
+                              prefs.edit().remove("zeroRoll").remove("zeroPitch").apply();
+                          })
+                          .setNegativeButton("Annuleren", null)
+                          .show();
+              }
+
+              @Override public void onTilt(int snap, float roll, float pitch, boolean lying) {
+                  Core.Tilt t = new Core.Tilt();
+                  t.snap = snap; t.roll = roll; t.pitch = pitch; t.lying = lying;
+                  slaveTilt = t;
               }
 
               private void startCamera() {
@@ -1073,6 +1373,7 @@ jobs:
                   }
                   Cam c = cam;
                   t.append('\n').append(camInfo.isEmpty() && c != null ? c.details : camInfo);
+                  if (showDiag && !diag.isEmpty()) t.append('\n').append(diag);
                   status.setText(t);
                   status.setTextColor(ok ? 0xFFB7F0B1 : 0xFFFFD9A0);
                   if (shutter != null) shutter.setAlpha(ok && !busy ? 1f : 0.35f);
@@ -1113,8 +1414,10 @@ jobs:
                   mine = theirs = null;
                   int id = ++shotId;
                   long t = Core.nextFrame(phase, period, c.now() + 20_000_000L);
-                  post(() -> s.sendShoot(id, t));
-                  c.grab(t, new Cam.Grab() {
+                  int device = tilt == null ? 0 : tilt.device();
+                  shotSnap = tilt == null ? 0 : tilt.snap;
+                  post(() -> s.sendShoot(id, t, device));
+                  c.grab(t, device, new Cam.Grab() {
                       @Override public void onImage(byte[] n, int w, int h, long ts) {
                           byte[] j = jpeg(n, w, h);
                           ui.post(() -> { if (id == shotId && busy) { mine = j; mineTs = ts; combine(); } });
@@ -1142,6 +1445,11 @@ jobs:
               }
 
               private static String stamp() { return "S20_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()); }
+          EINDE_BESTAND
+      - name: Bestand MainActivity.java (deel 3)
+        run: |
+          mkdir -p src/nl/stereo/s20
+          cat >> src/nl/stereo/s20/MainActivity.java <<'EINDE_BESTAND'
 
               private void combine() {
                   if (mine == null || theirs == null) return;
@@ -1195,7 +1503,17 @@ jobs:
                   i.setImageBitmap(l);
                   i.setOnClickListener(v -> closeReview());
                   review = i;
-                  root.addView(i, new FrameLayout.LayoutParams(MP, MP));
+                  boolean side = shotSnap % 180 != 0;
+                  FrameLayout.LayoutParams il = new FrameLayout.LayoutParams(side ? root.getHeight() : root.getWidth(), side ? root.getWidth() : root.getHeight(), Gravity.CENTER);
+                  if (side) {
+                      // groter dan het scherm voordat hij gedraaid wordt: negatieve marges houden hem in het midden
+                      int m = (root.getWidth() - root.getHeight()) / 2;
+                      il.gravity = Gravity.TOP | Gravity.START;
+                      il.leftMargin = m;
+                      il.topMargin = -m;
+                  }
+                  i.setRotation(shotSnap);
+                  root.addView(i, il);
                   TextView t = text(msg + "\nTik om verder te gaan", 16, Color.WHITE);
                   t.setPadding(dp(16), dp(36), dp(16), dp(12));
                   t.setBackgroundColor(0x99000000);
@@ -1239,11 +1557,6 @@ jobs:
               // ------------------------------------------------------------------ Cam.Cb
 
               @Override public void onInfo(String s) { camInfo = s; }
-          EINDE_BESTAND
-      - name: Bestand MainActivity.java (deel 3)
-        run: |
-          mkdir -p src/nl/stereo/s20
-          cat >> src/nl/stereo/s20/MainActivity.java <<'EINDE_BESTAND'
 
               @Override public void onFrame(long ts, TotalCaptureResult r) {
                   Session s = session;
@@ -1273,7 +1586,21 @@ jobs:
                       Cam c = cam;
                       if (s == null || !s.peerOk || !s.clock.ready() || st == null || c == null) return;
                       long extra = control.onFrame(ts + s.clock.offset(), st.phase, st.period);
-                      if (extra > 0) c.delayOnce(extra);
+                      c.setTrim(control.trim);
+                      if (extra > 0) {
+                          if (control.method == Core.PhaseControl.RESTART) c.restart();
+                          else c.delay(extra, control.method == Core.PhaseControl.BURST ? 10 : 1);
+                      }
+                      if (frames % 30 == 0) {
+                          Core.PhaseControl k = control;
+                          long t = c.now();
+                          double img = lastDiag == 0 ? 0 : (c.images - lastImages) * 1e9 / (t - lastDiag);
+                          lastDiag = t; lastImages = c.images;
+                          String d = String.format(Locale.GERMANY, "M %.3f · S %.3f ms · %.0f b/s · bel. %.1f ms · methode %d · trim %.0f µs · vraag %.1f bij %.1f",
+                                  st.period / 1e6, k.ownPeriod / 1e6, img, st.exposure / 1e6, k.method + 1, k.trim / 1e3, k.asked / 1e6, k.before / 1e6);
+                          diag = d;
+                          post(() -> s.sendInfo(d));
+                      }
                       if (frames % 10 == 0) {
                           long err = control.lastErr, rtt = s.clock.rtt();
                           post(() -> s.sendStatus(err, rtt, true));
@@ -1303,13 +1630,13 @@ jobs:
 
               @Override public void onFocus(float x, float y) { Cam c = cam; if (!master && c != null) c.focus(x, y); }
 
-              @Override public void onShoot(int id, long t) {
+              @Override public void onShoot(int id, long t, int device) {
                   Session s = session;
                   Cam c = cam;
                   if (master || s == null) return;
                   if (c == null || !c.running) { post(() -> s.sendFail(id, "camera niet klaar")); return; }
                   long off = s.clock.offset();
-                  c.grab(t - off, new Cam.Grab() {
+                  c.grab(t - off, device, new Cam.Grab() {
                       @Override public void onImage(byte[] n, int w, int h, long ts) {
                           byte[] j = jpeg(n, w, h);
                           io.execute(() -> s.sendPhoto(id, ts + off, j));
@@ -1326,10 +1653,19 @@ jobs:
 
               @Override public void onStatus(long err, long rtt, boolean ready) { slaveErr = err; slaveRtt = rtt; slaveReady = ready; }
 
+              @Override public void onInfoText(String s) { if (master) diag = s; }
+
               @Override public void onClosed(String why) {
+                  diag = "";
                   linkInfo = why;
                   slaveReady = false;
+          EINDE_BESTAND
+      - name: Bestand MainActivity.java (deel 4)
+        run: |
+          mkdir -p src/nl/stereo/s20
+          cat >> src/nl/stereo/s20/MainActivity.java <<'EINDE_BESTAND'
                   remote = null;
+                  slaveTilt = null;
               }
           }
           EINDE_BESTAND
@@ -1348,10 +1684,10 @@ jobs:
 
           /** Berichten tussen de twee telefoons, over USB of wifi. De slave meet het klokverschil. */
           final class Session {
-              static final int MASTER = 1, SLAVE = 2, VERSION = 1;
+              static final int MASTER = 1, SLAVE = 2, VERSION = 3;
               private static final int MAGIC = 0x53325332, MAX = 1 << 20, PART = 48 * 1024;
               private static final int HELLO = 1, PING = 2, PONG = 3, STATE = 4, FOCUS = 5, SHOOT = 6,
-                      PHOTO = 7, DATA = 8, FAIL = 9, STATUS = 10;
+                      PHOTO = 7, DATA = 8, FAIL = 9, STATUS = 10, INFO = 11, TILT = 12;
 
               /** Instellingen van de master die de slave overneemt. */
               static final class State {
@@ -1367,10 +1703,12 @@ jobs:
                   void onPeer(int role, int version);
                   void onState(State s);
                   void onFocus(float x, float y);
-                  void onShoot(int id, long tMaster);
+                  void onShoot(int id, long tMaster, int device);
+                  void onTilt(int snap, float roll, float pitch, boolean lying);
                   void onPhoto(int id, long tsMaster, byte[] jpeg);
                   void onFail(int id, String why);
                   void onStatus(long err, long rtt, boolean ready);
+                  void onInfoText(String s);
                   void onClosed(String why);
               }
 
@@ -1424,7 +1762,10 @@ jobs:
               }
 
               void sendFocus(float x, float y) { send(FOCUS, ByteBuffer.allocate(8).putFloat(x).putFloat(y)); }
-              void sendShoot(int id, long t) { send(SHOOT, ByteBuffer.allocate(12).putInt(id).putLong(t)); }
+              void sendShoot(int id, long t, int device) { send(SHOOT, ByteBuffer.allocate(16).putInt(id).putLong(t).putInt(device)); }
+              void sendTilt(Core.Tilt t) {
+                  send(TILT, ByteBuffer.allocate(13).putInt(t.snap).putFloat(t.roll).putFloat(t.pitch).put((byte) (t.lying ? 1 : 0)));
+              }
 
               void sendStatus(long err, long rtt, boolean ready) {
                   send(STATUS, ByteBuffer.allocate(17).putLong(err).putLong(rtt).put((byte) (ready ? 1 : 0)));
@@ -1433,6 +1774,11 @@ jobs:
               void sendFail(int id, String why) {
                   byte[] s = why.getBytes(java.nio.charset.StandardCharsets.UTF_8);
                   send(FAIL, ByteBuffer.allocate(4 + s.length).putInt(id).put(s));
+              }
+
+              void sendInfo(String t) {
+                  byte[] s = t.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                  send(INFO, ByteBuffer.allocate(s.length).put(s));
               }
 
               /** In stukken, zodat de klokmeting tussendoor blijft lopen. */
@@ -1509,7 +1855,8 @@ jobs:
                                   break;
                               }
                               case FOCUS: cb.onFocus(b.getFloat(), b.getFloat()); break;
-                              case SHOOT: cb.onShoot(b.getInt(), b.getLong()); break;
+                              case SHOOT: cb.onShoot(b.getInt(), b.getLong(), b.getInt()); break;
+                              case TILT: cb.onTilt(b.getInt(), b.getFloat(), b.getFloat(), b.get() != 0); break;
                               case PHOTO: {
                                   photoId = b.getInt(); photoTs = b.getLong();
                                   int n = b.getInt();
@@ -1528,6 +1875,7 @@ jobs:
                                   cb.onFail(id, new String(d, 4, len - 4, java.nio.charset.StandardCharsets.UTF_8));
                                   break;
                               }
+                              case INFO: cb.onInfoText(new String(d, java.nio.charset.StandardCharsets.UTF_8)); break;
                               case STATUS: cb.onStatus(b.getLong(), b.getLong(), b.get() != 0); break;
                               default:
                           }
