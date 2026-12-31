@@ -1117,7 +1117,7 @@ jobs:
                   c.grab(t, new Cam.Grab() {
                       @Override public void onImage(byte[] n, int w, int h, long ts) {
                           byte[] j = jpeg(n, w, h);
-                          ui.post(() -> { if (id == shotId && busy) { mine = j; mineTs = ts; finish(); } });
+                          ui.post(() -> { if (id == shotId && busy) { mine = j; mineTs = ts; combine(); } });
                       }
                       @Override public void onFail(String why) { ui.post(() -> failed(id, "Master: " + why)); }
                   });
@@ -1143,7 +1143,7 @@ jobs:
 
               private static String stamp() { return "S20_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()); }
 
-              private void finish() {
+              private void combine() {
                   if (mine == null || theirs == null) return;
                   byte[] l = masterRight ? theirs : mine, r = masterRight ? mine : theirs;
                   double ms = Math.abs(theirsTs - mineTs) / 1e6;
@@ -1319,7 +1319,7 @@ jobs:
               }
 
               @Override public void onPhoto(int id, long ts, byte[] j) {
-                  ui.post(() -> { if (id == shotId && busy) { theirs = j; theirsTs = ts; finish(); } });
+                  ui.post(() -> { if (id == shotId && busy) { theirs = j; theirsTs = ts; combine(); } });
               }
 
               @Override public void onFail(int id, String why) { ui.post(() -> failed(id, "Slave: " + why)); }
